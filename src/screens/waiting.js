@@ -8,12 +8,13 @@ import { Mascot } from '../ui/Mascot';
 import { LockCard, LockFrame } from '../ui/Lock';
 import { KerbMap } from '../map/KerbMap';
 import { useLang, useT } from '../lib/i18n';
+import { getCachedStreet } from '../services/reverseGeocode';
 import { REROUTE_CONFIG, actions, computeSoftThreshold, streetName, tripInfo, useActs, useNow, usePh, usePhoneId, useStore } from '../world/store';
 import { DRIVE_SPEED, OPENINGS, OPENINGS_START, PEAK_AT, ageMin, driveDist, listed, showDist, spacePt, spaceTitle } from '../world/data';
-import { DAY, MIN, dateLabel, hm, hmCeil, tier } from '../lib/clock';
+import { ALERT_DURATION_MS, DAY, MIN, dateLabel, hm, hmCeil, mmss, tier } from '../lib/clock';
 import { netPt, nextManeuver, pointAlong, route as findRoute, snap, streetById } from '../world/geo';
 import { nextLiveManeuver } from '../lib/polyline';
-import { posToLatLon, projectPointOntoRoute } from '../lib/geoCoords';
+import { buildLiveNavigationVisual } from '../lib/geoCoords';
 import { ageWord, byCar, toldLine } from '../lib/text';
 import { C } from '../theme/colors';
 import { ms, rf, s, vs } from '../theme/responsive';
@@ -104,22 +105,61 @@ export function Nothing() {
 }
 
 // ------------------------------------------------------------------ 08 alert armed
+function localAlertTime(value) {
+  const date = new Date(value);
+  if (!value || !Number.isFinite(date.getTime())) return null;
+  return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
+}
+
+function alertLocation(ph, t) {
+  const session = ph.alertSession;
+  if (!session.follow) {
+    const place = ph.savedPlaces?.find(item => item.id === ph.selectedSavedPlaceId);
+    if (place?.label === 'HOME') return t('Home', 'Zuhause');
+    if (place?.label === 'OFFICE') return t('Office', 'Büro');
+    if (place) return place.name || t('Saved place', 'Gespeicherter Ort');
+    if (ph.selectedRoad?.street) return ph.selectedRoad.street;
+    if (ph.selectedRoad?.label) return ph.selectedRoad.label.split(',')[0];
+  }
+  return getCachedStreet(session.latitude, session.longitude) || t('Around you', 'In deiner Nähe');
+}
+
 export function Armed() {
   const t = useT();
   const acts = useActs();
   const ph = usePh();
   const now = useNow();
-  const street = ph.watch?.street ?? ph.target ?? 'venloer';
-  const st = streetById(street);
-  const since = ph.watch?.since ?? now;
+  const session = ph.alertSession;
+  const location = session ? alertLocation(ph, t) : streetName(ph.watch?.street ?? ph.target ?? 'venloer');
+  const since = session ? localAlertTime(session.startedAt) : hm(ph.watch?.since ?? now);
+  const remaining = session
+    ? Date.parse(session.expiresAt) - Date.now()
+    : ALERT_DURATION_MS - (now - (ph.watch?.since ?? now));
+  const noPush = session && ['denied', 'unavailable'].includes(ph.perms.notif);
   return (
-    <Screen left={t('Watching', 'Beobachtet')} right={st.short}
+    <Screen
+      left={t('Watching', 'Beobachtet')}
+      back
+      onBack={() => acts.openStopAlertModal()}
+      right={<Text numberOfLines={1} style={din(12, 2, C.white, { maxWidth: s(155), opacity: 0.92 })}>{location}</Text>}
       foot={<Btn kind="cancel" icon={<Ico n="close" s={16} c={C.red} w={3.4} />} onPress={() => acts.stopWatching()}>{t('Stop watching', 'Nicht mehr beobachten')}</Btn>}
     >
-      <AmberPlaque top={t('Alert armed', 'Alarm ist aktiv')} line={t('We will ping you the moment a space frees on this street. Expect it around', 'Wir melden uns, sobald in dieser Straße ein Platz frei wird. Meist gegen')} time={hm(PEAK_AT)} />
-      <Strip>{t('Watching since', 'Beobachtet seit')} {hm(since)}</Strip>
-      <Notice icon="bell"><B color={C.ink}>{t('You can close the app.', 'Du kannst die App schließen.')}</B> {t('We watch the street so you can stop circling.', 'Wir beobachten die Straße, damit du nicht mehr kreisen musst.')}</Notice>
-      <View style={{ backgroundColor: C.bg, borderRadius: ms(10, 0.4), padding: s(14), alignItems: 'center' }}><Mascot pose="watching" w={150} /></View>
+      <AmberPlaque
+        top={t('Alert armed', 'Alarm ist aktiv')}
+        line={session
+          ? t(`Watching for a free space within ${session.radiusMeters} m. Time left`, `Wir suchen im Umkreis von ${session.radiusMeters} m. Verbleibende Zeit`)
+          : t('Watching for a free space on this street. Time left', 'Wir suchen in dieser Straße. Verbleibende Zeit')}
+        time={mmss(remaining)}
+      />
+      {since && <Strip>{t('Watching since', 'Beobachtet seit')} {since}</Strip>}
+      <Notice icon="bell">
+        {noPush ? t('Push notifications are off. Keep the app open to see new spaces.', 'Push-Mitteilungen sind aus. Lass die App geöffnet, um freie Plätze zu sehen.') : (
+          <><B color={C.ink}>{t('You can close the app.', 'Du kannst die App schließen.')}</B> {t('We watch the street so you can stop circling.', 'Wir beobachten die Straße, damit du nicht mehr kreisen musst.')}</>
+        )}
+      </Notice>
+      <View style={{ backgroundColor: C.bg, borderRadius: ms(10, 0.4), padding: s(14), alignItems: 'center' }}>
+        <Mascot pose="watching" w={150} label={t('A meerkat on watch', 'Ein Erdmännchen hält Ausschau')} />
+      </View>
     </Screen>
   );
 }
@@ -248,29 +288,17 @@ export function OnTheWay() {
     youPos = trip.lngLats ? (ph.gps ?? ph.pos) : at;
   } else {
     const rawPos = ph.gps ?? trip.from;
-    const rawLL = posToLatLon(rawPos);
-    const proj = projectPointOntoRoute(rawLL, trip.lngLats);
+    const snapLimit = computeSoftThreshold(ph.gps?.accuracy);
+    const visual = buildLiveNavigationVisual(trip, rawPos, snapLimit);
+    const proj = visual.proj;
+    youPos = visual.youPos;
+    rest = visual.route;
     const liveMan = arrived
       ? { kind: 'arrive', distToTurn: 0, en: spaceTitle(sp), de: spaceTitle(sp) }
       : nextLiveManeuver(trip, proj, info.rest, spaceTitle(sp));
 
     kind = arrived ? 'arrive' : liveMan.kind;
     dist = arrived ? 0 : showDist(liveMan.distToTurn);
-
-    const snapLimit = computeSoftThreshold(ph.gps?.accuracy);
-    if (proj && proj.crossTrackMeters <= snapLimit) {
-      // Snap live blue pointer onto the road line & trim passed segment behind pointer
-      youPos = { latitude: proj.snappedCoord[1], longitude: proj.snappedCoord[0] };
-      rest = { ...trip, lngLats: proj.remainingCoords };
-    } else if (proj) {
-      youPos = rawPos;
-      rest = {
-        ...trip,
-        lngLats: [[rawLL.longitude, rawLL.latitude], ...proj.remainingCoords],
-      };
-    } else {
-      youPos = rawPos;
-    }
 
     if (heading === null) {
       heading = proj?.segmentBearing ?? trip.routeBearing ?? null;

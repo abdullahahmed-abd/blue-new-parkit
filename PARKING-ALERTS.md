@@ -1,6 +1,6 @@
 # Parking alerts
 
-The home screen starts alerts at the selected road or saved place. With no selection it follows the phone. Choose Here to clear the selection before starting a moving search. A new search replaces the previous one. The countdown uses the server expiry. A cold restart restores the server pin as fixed because GET_ACTIVE_SEARCH has no follow flag. Tap Follow me to start following again.
+The home screen starts alerts at the selected road or saved place. With no selection it follows the phone. Choose Here to clear the selection before starting a moving search. A new search replaces the previous one. The countdown runs for 30 minutes or until the server expiry, whichever comes first. Stopping or reaching zero on the watching screen returns to the map and refreshes the selected area's slots. A cold restart restores the server pin as fixed because GET_ACTIVE_SEARCH has no follow flag. Tap Follow me to start following again.
 
 The app uses its existing foreground GPS watcher. Only a moving search sends location updates, at least 40 metres and 6 seconds apart. Stopping or parking ends alert updates. The map and navigation can still use GPS. Background notifications use the last accepted search centre.
 

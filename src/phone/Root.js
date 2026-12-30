@@ -21,6 +21,7 @@ export default function Root() {
   const Cmp = SCREEN_COMPONENTS[screenId];
   const lock = LOCK.has(screenId);
   const modal = ph.upgradeModal;
+  const stopAlertModal = Boolean(ph.stopAlertModal);
 
   // screen transition: fade and a 22 px slide in the direction of travel
   const anim = useRef(new Animated.Value(1)).current;
@@ -53,7 +54,9 @@ export default function Root() {
   useEffect(() => {
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
       const cur = useStore.getState().phones.A;
+      if (cur.stopAlertModal) { actions.closeStopAlertModal('A'); return true; }
       if (cur.sheet) { actions.sheet('A', null); return true; }
+      if (top(cur) === 'armed') { actions.openStopAlertModal('A'); return true; }
       if (cur.nav.length > 1) { actions.back('A'); return true; }
       return false;
     });
@@ -160,6 +163,39 @@ export default function Root() {
             </View>
           </Pressable>
         </View>
+      ) : null}
+
+      {stopAlertModal ? (
+        <Modal transparent animationType="fade" visible onRequestClose={() => actions.closeStopAlertModal('A')} statusBarTranslucent>
+          <View style={{ flex: 1, backgroundColor: C.dim, alignItems: 'center', justifyContent: 'center', padding: s(20) }}>
+            <View style={{ width: '100%', maxWidth: 360, backgroundColor: '#fff', borderWidth: bw(3), borderColor: C.blue, borderRadius: ms(14, 0.4), padding: s(20), gap: ms(14) }}>
+              <SignBox fill={C.amber} inset={3} ring={2} radius={12} style={{ width: s(60), height: s(60), alignSelf: 'center', alignItems: 'center', justifyContent: 'center' }}>
+                <Ico n="bell" s={28} c={C.ink} w={2.6} />
+              </SignBox>
+              <Text style={[din(17, 1.4, C.ink), { textAlign: 'center' }]}>
+                {t('Stop watching?', 'Beobachten beenden?')}
+              </Text>
+              <Text style={[body(14, C.grey, { lineHeight: rf(14) * 1.45, textAlign: 'center' })]}>
+                {t(
+                  'Do you want to stop the 30-minute parking alert and return to the map?',
+                  'Möchtest du den 30-Minuten-Parkalarm beenden und zur Karte zurückkehren?',
+                )}
+              </Text>
+              <Btn
+                kind="cancel"
+                onPress={() => {
+                  actions.closeStopAlertModal('A');
+                  actions.stopWatching('A');
+                }}
+              >
+                {t('Yes, stop watching', 'Ja, beenden')}
+              </Btn>
+              <Btn kind="outline" onPress={() => actions.closeStopAlertModal('A')}>
+                {t('No, keep watching', 'Nein, weiter suchen')}
+              </Btn>
+            </View>
+          </View>
+        </Modal>
       ) : null}
 
       {modal ? (

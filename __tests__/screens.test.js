@@ -2,10 +2,20 @@
 import React from 'react';
 import ReactTestRenderer, { act } from 'react-test-renderer';
 import Root from '../src/phone/Root';
+import { MASCOT_XML } from '../src/assets/mascotXml';
 import { SCREENS } from '../src/flow';
 import { enter, useStore } from '../src/world/store';
 
 jest.useFakeTimers();
+
+// The JS renderer accepts CSS calc(), but Android's SVGLength parses a number.
+test.each(Object.keys(MASCOT_XML))('mascot %s uses numeric SVG stroke widths', pose => {
+  const widths = [...MASCOT_XML[pose].matchAll(/stroke-width="([^"]*)"/g)];
+  expect(widths.length).toBeGreaterThan(0);
+  for (const [, width] of widths) {
+    expect(width).toMatch(/^\d+(?:\.\d+)?$/);
+  }
+});
 
 describe('Parkit screens', () => {
   test.each(SCREENS.map((s) => [s.id]))('renders %s', async (id) => {

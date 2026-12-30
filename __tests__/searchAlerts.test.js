@@ -215,6 +215,22 @@ test('inactive location response clears the session even without coordinates', a
   expect(fail).not.toHaveBeenCalled();
 });
 
+test('a longer server search is stopped at 30 minutes even after a resume', async () => {
+  const longer = { ...session, expiresAt: new Date(Date.now() + 3600000).toISOString() };
+  authorizedPost.mockReset().mockResolvedValue(longer);
+  await alerts.sync(origin, true);
+  const deadline = Date.now() + 30 * 60000;
+  expect(Date.parse(publish.mock.calls.at(-1)[0].expiresAt)).toBe(deadline);
+  await jest.advanceTimersByTimeAsync(10 * 60000);
+  await alerts.sync();
+  expect(Date.parse(publish.mock.calls.at(-1)[0].expiresAt)).toBe(deadline);
+  await jest.advanceTimersByTimeAsync(20 * 60000);
+  expect(authorizedPost).toHaveBeenLastCalledWith('/search-alerts', {
+    requestType: 'STOP_SEARCH', sessionId: 's',
+  });
+  expect(publish).toHaveBeenLastCalledWith(null, []);
+});
+
 test('optional null slots, expired restore and late notifications are safe', async () => {
   await alerts.sync();
   authorizedPost.mockResolvedValueOnce({

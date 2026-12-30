@@ -12,7 +12,7 @@ import { haversineMeters, isNearEhrenfeld, posToLatLon } from '../lib/geoCoords'
 import { useT } from '../lib/i18n';
 import { actions, streetName, useActs, useNow, usePh, useStore, usePhoneId } from '../world/store';
 import { ADDRESSES, PLACES, STREET_ANCHOR, ageMin, driveDist, fits, listed, showDist, spacePt, spaceTitle, tightOnes } from '../world/data';
-import { MIN, hm, tier } from '../lib/clock';
+import { MIN, hm, mmss, tier } from '../lib/clock';
 import { STREETS, dist, houseNear, netPt, snap, streetById } from '../world/geo';
 import { addr } from '../lib/text';
 import { C } from '../theme/colors';
@@ -145,8 +145,7 @@ export function Home() {
   const find = () => { if (ph.offline) acts.go('offline'); else acts.search(ph.origin === 'street' ? 'here' : ph.origin); };
   const freeSpaces = useMemo(() => spaces.filter((sp) => sp.status === 'free'), [spaces]);
   const alert = ph.alertSession;
-  const seconds = alert ? Math.max(0, Math.ceil((Date.parse(alert.expiresAt)-Date.now())/1000)) : 0;
-  const countdown = Math.floor(seconds/60) + ':' + String(seconds%60).padStart(2,'0');
+  const countdown = alert ? mmss(Date.parse(alert.expiresAt) - Date.now()) : '';
   const activeRadius = ph.settings?.dist || 400;
 
   const onHomeBtn = () => {
@@ -280,10 +279,12 @@ export function Home() {
       foot={
         <>
           {ph.alertSpot ? <Btn onPress={() => acts.navigateAlert()}>{t('Navigate to open spot','Zum freien Platz')}</Btn> : null}
-          <View style={{flexDirection:'row',justifyContent:'space-around',alignItems:'center'}}>
-            {alert ? <TextLink onPress={() => actions.alerts.stop()}>{t('Stop alerts','Stopp') + ' ' + countdown + ' / ' + alert.radiusMeters + ' m'}</TextLink> : null}
-            <TextLink onPress={() => acts.arm()}>{alert ? (activeRoad || activeSavedPlace ? t('Watch selection','Auswahl beobachten') : t('Follow me','Mir folgen')) : t('Alert me when a spot opens','Bei freiem Platz melden')}</TextLink>
-          </View>
+          {alert ? (
+            <View style={{flexDirection:'row',justifyContent:'space-around',alignItems:'center'}}>
+              <TextLink onPress={() => acts.stopWatching()}>{t('Stop alerts','Stopp') + ' ' + countdown + ' / ' + alert.radiusMeters + ' m'}</TextLink>
+              <TextLink onPress={() => acts.arm()}>{activeRoad || activeSavedPlace ? t('Watch selection','Auswahl beobachten') : t('Follow me','Mir folgen')}</TextLink>
+            </View>
+          ) : null}
           {alert && ph.perms.notif === 'unavailable' ? (
             <Micro>{t('Push unavailable. Reopen the app to retry.', 'Push nicht verfügbar. App erneut öffnen.')}</Micro>
           ) : null}
@@ -1247,7 +1248,7 @@ export function SavedPlaces() {
               {coordMode === 'pin' ? (
                 <View style={{ gap: vs(6) }}>
                   <KerbMap
-                    height={170}
+                    height={340}
                     zoom={1}
                     you={activeLL}
                     pickedCoord={pickedCoord}

@@ -535,18 +535,28 @@ export function sendParkingEvent(latitude, longitude, eventType, { street, vehic
     );
   }
   const road = cleanStreet(street);
+  if (!road) {
+    console.warn('[Parkit][ParkingEvent] Geocoding/street unresolved; sending street=null', {
+      eventType: normEvent,
+      latitude,
+      longitude,
+      rawStreet: street ?? null,
+    });
+  }
   const vehicle = vehicleType != null
     ? validateVehicleType(vehicleType, '/parkit-api/parking-event')
     : null;
+  const payload = {
+    eventType: normEvent,
+    latitude,
+    longitude,
+    street: road ?? null,
+    ...(vehicle ? { vehicleType: vehicle } : {}),
+  };
+  console.log('[Parkit][ParkingEvent] Outgoing JSON:', JSON.stringify(payload));
   return authorizedPost(
     '/parking-event',
-    {
-      latitude,
-      longitude,
-      ...(road ? { street: road } : {}),
-      ...(vehicle ? { vehicleType: vehicle } : {}),
-      eventType: normEvent,
-    },
+    payload,
     { ...opts, responseType: 'text' },
   );
 }

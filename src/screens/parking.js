@@ -6,11 +6,11 @@ import {
 import { KerbMap } from '../map/KerbMap';
 import { LockCard, LockFrame } from '../ui/Lock';
 import { useLang, useT } from '../lib/i18n';
-import { leavingSpace, occupiedNear, tripInfo, useActs, useNow, usePh, usePhoneId, useStore } from '../world/store';
+import { REROUTE_CONFIG, computeSoftThreshold, leavingSpace, occupiedNear, tripInfo, useActs, useNow, usePh, usePhoneId, useStore } from '../world/store';
 import { WALK_SPEED, showDist, spacePos, spaceTitle } from '../world/data';
 import { DEFAULT_REGION } from '../config/env';
 import { useAreaName } from '../services/reverseGeocode';
-import { haversineMeters, isNearEhrenfeld, posToLatLon, projectPointOntoRoute } from '../lib/geoCoords';
+import { buildLiveNavigationVisual, haversineMeters, isNearEhrenfeld, posToLatLon } from '../lib/geoCoords';
 import { MIN, dateLabel, dayIndex, dur, hm } from '../lib/clock';
 import { netPt, pointAlong, route as findRoute, snap, streetById } from '../world/geo';
 import { addr, ordinal, searchingLine } from '../lib/text';
@@ -221,9 +221,10 @@ export function Walk() {
   const straightDist = isLive
     ? haversineMeters(hereLL.latitude, hereLL.longitude, pkLL.latitude, pkLL.longitude)
     : 0;
-  const proj = isLive && Array.isArray(trip.lngLats) && trip.lngLats.length >= 2
-    ? projectPointOntoRoute(hereLL, trip.lngLats)
-    : null;
+  const snapLimit = computeSoftThreshold(ph.gps?.accuracy);
+  const visual = isLive ? buildLiveNavigationVisual(trip, here, snapLimit) : null;
+  const proj = visual?.proj ?? null;
+  const youPos = isLive ? visual.youPos : here;
   const demoRest = isLive ? null : findRoute(here, trip.to);
   const remMeters = isLive
     ? (proj ? Math.max(proj.remainingMeters, straightDist) : (trip.apiDistance ?? straightDist))
@@ -236,19 +237,24 @@ export function Walk() {
   const canLeave = isLive ? arrived : true;
   const { title, sub } = parkedDisplayAddress(pk, t, areaName);
   const drivers = world.searchers.length;
+  const heading = isLive
+    ? (typeof ph.gps?.heading === 'number' ? ph.gps.heading : (proj?.segmentBearing ?? trip.routeBearing ?? null))
+    : null;
   const mapRoute = isLive
-    ? { lngLats: trip.lngLats, isFallback: Boolean(trip.isFallback) }
+    ? { ...(visual?.route ?? trip), isFallback: Boolean(trip.isFallback) }
     : demoRest;
   const mapFit = isLive
-    ? [hereLL, pkLL]
+    ? undefined
     : [netPt(here), netPt(trip.to)];
 
   return (
-    <Screen left={t('Walk back', 'Zurück zum Auto')} right={trip.loadingWalk ? t('Loading...', 'Lädt...') : arrived ? t('At your car', 'Am Auto') : `${mins} min`} flush
+    <Screen left={t('Walk back', 'Zurück zum Auto')} right={trip.rerouting ? t(`Recalculating... (${(trip.rerouteCount ?? 0) + 1})`, `Neu berechnen... (${(trip.rerouteCount ?? 0) + 1})`) : trip.loadingWalk ? t('Loading...', 'Lädt...') : arrived ? t('At your car', 'Am Auto') : `${mins} min`} flush
       foot={
         <>
           {trip.walkError ? (
             <Btn kind="outline" onPress={() => acts.startWalk()}>{t('Retry route', 'Route erneut laden')}</Btn>
+          ) : isLive && !arrived && (trip.rerouteCount ?? 0) >= REROUTE_CONFIG.MAX_REROUTES_PER_SESSION && !trip.rerouting ? (
+            <Btn kind="outline" onPress={() => acts.walkRerouteNow()}>{t('Recalculate', 'Neu berechnen')}</Btn>
           ) : null}
           <Btn icon={<ArrowR />} disabled={!canLeave} onPress={() => acts.go('confirm')}>
             {canLeave
@@ -260,8 +266,8 @@ export function Walk() {
         </>
       }
     >
-      <KerbMap fill flush now={now} car={ph.car} you={here} route={mapRoute} carAt={{ pos: trip.to, label: t('CAR', 'AUTO') }} allSpaces={world.spaces}
-        fit={mapFit} label={t('Walking route to your car', 'Fußweg zu deinem Auto')} />
+      <KerbMap fill flush now={now} car={ph.car} you={youPos} heading={heading} followUser={isLive} route={mapRoute} carAt={{ pos: trip.to, label: t('CAR', 'AUTO') }} allSpaces={world.spaces}
+        fit={mapFit} zoom={isLive ? 2 : 1} label={t('Walking route to your car', 'Fußweg zu deinem Auto')} />
       <CarInfo>
         <Plaque>
           <LocPlaque street={title} sub={`${sub} · ${t('your car', 'dein Auto')}`} />

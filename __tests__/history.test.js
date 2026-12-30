@@ -85,7 +85,7 @@ test.each(['PARK', 'LEAVE'])('%s sends only a real, trimmed street when availabl
       ...gps,
       eventType,
       vehicleType: 'SUV',
-      ...(street === '  MG Road ' ? { street: 'MG Road' } : {}),
+      street: street === '  MG Road ' ? 'MG Road' : null,
     });
   }
 });
@@ -130,7 +130,7 @@ test('an unrelated parked location or account never supplies a street to another
   const parked = await actions.fetchParkedCar('A');
   expect(parked.streetName).toBeNull();
   await actions.confirmLeaving('A');
-  expect(bodyAt(1)).not.toHaveProperty('street');
+  expect(bodyAt(1).street).toBeNull();
   await saveSessionPatch({ parkedStreet: { ...gps, street: 'Test Road' } });
   await saveSessionPatch({ userId: 'another-user' });
   expect((await getSession()).parkedStreet).toBeNull();
@@ -168,7 +168,7 @@ test('an incomplete setup asks for the vehicle before PARK and returns to the sa
   expect(useStore.getState().phones.A.nav).toEqual(nav);
   expect((await getSession()).vehicleType).toBe('PICKUP');
   await actions.parkHere('A');
-  expect(bodyAt(1)).toEqual({ ...gps, eventType: 'PARK', vehicleType: 'PICKUP' });
+  expect(bodyAt(1)).toEqual({ ...gps, street: null, eventType: 'PARK', vehicleType: 'PICKUP' });
 });
 
 test('a valid profile vehicle overrides a stale session type when parking', async () => {
@@ -193,7 +193,7 @@ test('a selected road supplies the street only at the selected point', async () 
   const elsewhere = { ...gps, latitude: 23.27 };
   actions.patch('A', { parked: null, gps: elsewhere });
   await actions.confirmLeaving('A');
-  expect(bodyAt(2)).toEqual({ ...elsewhere, eventType: 'LEAVE', vehicleType: 'SUV' });
+  expect(bodyAt(2)).toEqual({ ...elsewhere, street: null, eventType: 'LEAVE', vehicleType: 'SUV' });
 });
 
 test('a direct LEAVE reuses a named free slot at the exact GPS point without a route', async () => {
@@ -214,7 +214,7 @@ test('the name of a business in a search result is not a street', async () => {
     .mockResolvedValueOnce(response(accepted, 202));
   await actions.selectRoadResult('A', { ...gps, street: null, name: 'Cafe', label: 'Cafe, Bhopal' });
   await actions.parkHere('A');
-  expect(bodyAt(1)).not.toHaveProperty('street');
+  expect(bodyAt(1).street).toBeNull();
 });
 
 test('cached geocoder road excludes the city and takes precedence over an unrelated search', async () => {
@@ -380,5 +380,61 @@ test.each(['PARK', 'LEAVE'])('%s resolves a street on a cold cache before postin
     expect(bodyAt(1)).toMatchObject({ eventType, street: 'Lake Road' });
   } finally {
     lookup.mockRestore();
+  }
+});
+
+test.each(['PARK', 'LEAVE'])('%s falls back to Photon reverse when Nominatim omits road', async eventType => {
+  const geo = require('../src/services/reverseGeocode');
+  const resolveForTest = geo.resolveAreaName;
+  const lookup = jest.spyOn(geo, 'resolveAreaName').mockImplementation((lat, lon, opts) =>
+    resolveForTest(lat, lon, { ...opts, allowInTests: true }),
+  );
+  global.fetch
+    .mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        category: 'highway',
+        name: '',
+        address: { residential: 'Chowki Talaiya', suburb: 'Ibrahimpura', city: 'Bhopal' },
+      }),
+    })
+    .mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        features: [{ properties: { street: '  Neem Road  ', locality: 'Ibrahimpura', city: 'Bhopal' } }],
+      }),
+    })
+    .mockResolvedValueOnce(response(accepted, 202));
+  actions.patch('A', {
+    gps: { latitude: eventType === 'PARK' ? 23.2549041 : 23.2551041, longitude: 77.3995672 },
+  });
+  try {
+    if (eventType === 'PARK') await actions.parkHere('A');
+    else await actions.confirmLeaving('A');
+    expect(bodyAt(2)).toMatchObject({ eventType, street: 'Neem Road' });
+  } finally {
+    lookup.mockRestore();
+  }
+});
+
+test('logs warning and sends street: null when geocoding fails completely', async () => {
+  const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+  const geo = require('../src/services/reverseGeocode');
+  const resolveForTest = geo.resolveAreaName;
+  const lookup = jest.spyOn(geo, 'resolveAreaName').mockImplementation((lat, lon, opts) =>
+    resolveForTest(lat, lon, { ...opts, allowInTests: true }),
+  );
+  global.fetch
+    .mockResolvedValueOnce({ ok: false, status: 429 })
+    .mockResolvedValueOnce({ ok: false, status: 503 })
+    .mockResolvedValueOnce(response(accepted, 202));
+  actions.patch('A', { gps: { latitude: 23.291, longitude: 77.419 } });
+  try {
+    await actions.confirmLeaving('A');
+    expect(bodyAt(2)).toMatchObject({ eventType: 'LEAVE', street: null });
+    expect(warnSpy).toHaveBeenCalled();
+  } finally {
+    lookup.mockRestore();
+    warnSpy.mockRestore();
   }
 });

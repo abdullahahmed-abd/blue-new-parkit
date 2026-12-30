@@ -41,9 +41,80 @@ export function formatAreaFallback(lat, lon) {
   return coordKey(lat, lon);
 }
 
-function addressRoad(address) {
-  return cleanStreet(address?.road) || cleanStreet(address?.street) ||
-    cleanStreet(address?.pedestrian) || cleanStreet(address?.footway);
+function addressRoad(address, json = null) {
+  return (
+    cleanStreet(address?.road) ||
+    cleanStreet(address?.street) ||
+    cleanStreet(address?.pedestrian) ||
+    cleanStreet(address?.footway) ||
+    cleanStreet(address?.path) ||
+    cleanStreet(address?.cycleway) ||
+    cleanStreet(address?.trunk) ||
+    cleanStreet(address?.primary) ||
+    cleanStreet(address?.secondary) ||
+    cleanStreet(address?.tertiary) ||
+    cleanStreet(address?.service) ||
+    cleanStreet(address?.track) ||
+    cleanStreet(json?.category === 'highway' ? json?.name : null)
+  );
+}
+
+function photonRoad(photonJson) {
+  const features = Array.isArray(photonJson?.features) ? photonJson.features : [];
+  for (const f of features) {
+    const props = f?.properties;
+    if (!props || typeof props !== 'object') continue;
+    const road =
+      cleanStreet(props.street) ||
+      ((props.osm_key === 'highway' || props.type === 'street') ? cleanStreet(props.name) : null);
+    if (road) return road;
+  }
+  return null;
+}
+
+function photonAreaLabel(photonJson, lat, lon) {
+  const features = Array.isArray(photonJson?.features) ? photonJson.features : [];
+  for (const f of features) {
+    const props = f?.properties;
+    if (!props || typeof props !== 'object') continue;
+    const road = photonRoad({ features: [f] });
+    const locality = road || props.locality || props.district;
+    const city = props.city || props.county || props.state;
+    if (locality && city && String(locality).toLowerCase() !== String(city).toLowerCase()) {
+      return `${locality}, ${city}`;
+    }
+    if (locality) return locality;
+    if (city) return city;
+  }
+  return formatAreaFallback(lat, lon);
+}
+
+async function fetchPhotonReverse(lat, lon, signal) {
+  const url = `https://photon.komoot.io/reverse?lat=${encodeURIComponent(
+    lat,
+  )}&lon=${encodeURIComponent(lon)}&limit=5`;
+  try {
+    const res = await fetch(url, {
+      headers: { Accept: 'application/json' },
+      signal,
+    });
+    if (!res || !res.ok) {
+      console.warn('[Parkit][ReverseGeocode] Photon reverse failed', {
+        lat,
+        lon,
+        status: res?.status ?? null,
+      });
+      return null;
+    }
+    return await res.json();
+  } catch (err) {
+    console.warn('[Parkit][ReverseGeocode] Photon reverse error', {
+      lat,
+      lon,
+      message: err?.message ?? String(err),
+    });
+    return null;
+  }
 }
 
 function extractAreaLabel(data, lat, lon) {
@@ -136,23 +207,57 @@ export async function resolveAreaName(lat, lon, { allowInTests = false, requireR
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
     const timer = controller ? setTimeout(() => controller.abort(), GEO_TIMEOUT_MS) : null;
     try {
-      const url = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${encodeURIComponent(
-        lat,
-      )}&lon=${encodeURIComponent(lon)}&zoom=18&addressdetails=1`;
-      const res = await fetch(url, {
-        headers: {
-          Accept: 'application/json',
-          'User-Agent': 'ParkitRN/1.0 (https://parkit.sundukpay.com)',
-        },
-        signal: controller?.signal,
-      });
-      if (!res || !res.ok) {
-        return formatAreaFallback(lat, lon);
+      const fallback = formatAreaFallback(lat, lon);
+      let label = fallback;
+      let road = null;
+
+      try {
+        const url = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${encodeURIComponent(
+          lat,
+        )}&lon=${encodeURIComponent(lon)}&zoom=18&addressdetails=1`;
+        const res = await fetch(url, {
+          headers: {
+            Accept: 'application/json',
+            'User-Agent': 'ParkitRN/1.0 (https://parkit.sundukpay.com)',
+          },
+          signal: controller?.signal,
+        });
+        if (!res || !res.ok) {
+          console.warn('[Parkit][ReverseGeocode] Nominatim reverse failed', {
+            lat,
+            lon,
+            status: res?.status ?? null,
+          });
+        } else {
+          const json = await res.json();
+          label = extractAreaLabel(json, lat, lon);
+          road = addressRoad(json?.address, json);
+        }
+      } catch (err) {
+        console.warn('[Parkit][ReverseGeocode] Nominatim reverse error', {
+          lat,
+          lon,
+          message: err?.message ?? String(err),
+        });
       }
-      const json = await res.json();
-      const label = extractAreaLabel(json, lat, lon);
-      const road = addressRoad(json?.address);
-      if (!road && label === formatAreaFallback(lat, lon)) return label;
+
+      if (!road && (requireRoad || label === fallback)) {
+        const photonJson = await fetchPhotonReverse(lat, lon, controller?.signal);
+        if (photonJson) {
+          const pRoad = photonRoad(photonJson);
+          if (pRoad) {
+            road = pRoad;
+          }
+          if (label === fallback) {
+            label = photonAreaLabel(photonJson, lat, lon);
+          }
+        }
+      }
+
+      if (!road && requireRoad) {
+        console.warn('[Parkit][ReverseGeocode] No road name found for coordinates', { lat, lon });
+      }
+      if (!road && label === fallback) return label;
       const entry = { label, road };
       memoryCache.set(key, entry);
       try {
@@ -161,7 +266,12 @@ export async function resolveAreaName(lat, lon, { allowInTests = false, requireR
         // ignore cache write failure
       }
       return label;
-    } catch {
+    } catch (err) {
+      console.warn('[Parkit][ReverseGeocode] Reverse geocoding failed', {
+        lat,
+        lon,
+        message: err?.message ?? String(err),
+      });
       return formatAreaFallback(lat, lon);
     } finally {
       if (timer) clearTimeout(timer);

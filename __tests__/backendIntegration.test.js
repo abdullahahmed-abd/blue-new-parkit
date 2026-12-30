@@ -1667,6 +1667,118 @@ test('WALK_TO_CAR: uses 5 km/h duration, renders dashed fallback line + banner, 
   expect(top(useStore.getState().phones.A)).toBe('home');
 });
 
+test('WALK_TO_CAR trims route behind snapped blue dot and auto-reroutes on deviation', async () => {
+  await AsyncStorage.setItem('@parkit/installed_v1', '1');
+  await saveSessionPatch({
+    installationId: generateUuidV4(),
+    accessToken: 'reg-tok',
+    refreshToken: 'reg-ref',
+    userId: 'User-walk-nav',
+    accountType: 'REGISTERED',
+    setupComplete: true,
+  });
+
+  useStore.setState((s) => ({
+    phones: {
+      ...s.phones,
+      A: {
+        ...s.phones.A,
+        auth: 'google',
+        accountType: 'REGISTERED',
+        gps: { latitude: 23.2580, longitude: 77.4110, accuracy: 8, speed: 1.4 },
+        parked: {
+          at: Date.now() - 600000,
+          pos: { latitude: 23.2610, longitude: 77.4110, street: 'live' },
+          street: 'live',
+          isBackendCar: true,
+        },
+        nav: ['home', 'yourcar'],
+      },
+    },
+  }));
+
+  global.fetch.mockResolvedValueOnce({
+    ok: true,
+    status: 200,
+    text: async () => JSON.stringify({
+      message: 'Walking route found',
+      distance: 334,
+      duration: 240,
+      osrmResponse: {
+        code: 'Ok',
+        routes: [{
+          distance: 334,
+          duration: 240,
+          geometry: {
+            type: 'LineString',
+            coordinates: [
+              [77.4110, 23.2580],
+              [77.4110, 23.2595],
+              [77.4110, 23.2610],
+            ],
+          },
+        }],
+      },
+    }),
+  });
+
+  await act(async () => {
+    await actions.startWalk('A');
+  });
+
+  let tree;
+  await act(async () => {
+    tree = ReactTestRenderer.create(<Root />);
+  });
+
+  // Walk halfway north along the route (slightly east within snap threshold)
+  await act(async () => {
+    actions.onGpsFix('A', { latitude: 23.2595, longitude: 77.41105, accuracy: 8, speed: 1.4 });
+  });
+  const routeSrc = tree.root.findByProps({ id: 'active-route-src' });
+  const routeCoords = routeSrc.props.data.features[0].geometry.coordinates;
+  expect(routeCoords[0][1]).toBeCloseTo(23.2595, 4);
+  expect(routeCoords[0][0]).toBeCloseTo(77.4110, 4);
+  const youMarker = tree.root.findByProps({ id: 'you-marker' });
+  expect(youMarker.props.lngLat[0]).toBeCloseTo(77.4110, 4);
+  expect(youMarker.props.lngLat[1]).toBeCloseTo(23.2595, 4);
+  await act(async () => { tree.unmount(); });
+
+  // Deviate > 50m east with good accuracy -> auto-reroute triggers WALK_TO_CAR
+  global.fetch.mockResolvedValueOnce({
+    ok: true,
+    status: 200,
+    text: async () => JSON.stringify({
+      message: 'Walking route found',
+      distance: 280,
+      duration: 200,
+      osrmResponse: {
+        code: 'Ok',
+        routes: [{
+          distance: 280,
+          duration: 200,
+          geometry: {
+            type: 'LineString',
+            coordinates: [
+              [77.4119, 23.2595],
+              [77.4110, 23.2610],
+            ],
+          },
+        }],
+      },
+    }),
+  });
+
+  await act(async () => {
+    actions.onGpsFix('A', { latitude: 23.2595, longitude: 77.4119, accuracy: 10, speed: 1.5 });
+  });
+  expect(global.fetch).toHaveBeenCalledTimes(2);
+  const rerouteReq = JSON.parse(global.fetch.mock.calls[1][1].body);
+  expect(rerouteReq).toEqual({ requestType: 'WALK_TO_CAR', userLat: 23.2595, userLon: 77.4119 });
+  expect(useStore.getState().phones.A.walk.rerouteCount).toBe(1);
+  expect(useStore.getState().phones.A.walk.lngLats[0]).toEqual([77.4119, 23.2595]);
+});
+
 test('PARK/LEAVE: LEAVE sends current GPS, handles 400 Car Too Far soft notice + Route to Car, clears parked on 202, and omits radius on NEARBY_PARKING_SLOTS', async () => {
   await AsyncStorage.setItem('@parkit/installed_v1', '1');
   await saveSessionPatch({
@@ -1743,7 +1855,7 @@ test('PARK/LEAVE: LEAVE sends current GPS, handles 400 Car Too Far soft notice +
     await actions.confirmLeaving('A');
   });
   const leaveBody = JSON.parse(global.fetch.mock.calls[3][1].body);
-  expect(leaveBody).toEqual({ latitude: 23.258, longitude: 77.411, eventType: 'LEAVE' });
+  expect(leaveBody).toEqual({ latitude: 23.258, longitude: 77.411, street: null, eventType: 'LEAVE' });
   expect(useStore.getState().phones.A.carTooFarError).toContain('within 50 m');
   expect(useStore.getState().phones.A.parked).toBeTruthy();
 

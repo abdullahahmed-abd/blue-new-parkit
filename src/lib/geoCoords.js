@@ -255,6 +255,33 @@ export function projectPointOntoRoute(currentLatLon, coords) {
   };
 }
 
+/**
+ * Snaps `rawPos` onto `trip.lngLats` when within `snapLimitMeters` and trims the passed
+ * portion of the route polyline behind the live pointer so route and blue dot move together.
+ */
+export function buildLiveNavigationVisual(trip, rawPos, snapLimitMeters) {
+  const rawLL = posToLatLon(rawPos);
+  const proj = projectPointOntoRoute(rawLL, trip?.lngLats);
+  if (proj && proj.crossTrackMeters <= snapLimitMeters) {
+    return {
+      proj,
+      youPos: { latitude: proj.snappedCoord[1], longitude: proj.snappedCoord[0] },
+      route: { ...trip, lngLats: proj.remainingCoords },
+    };
+  }
+  if (proj) {
+    return {
+      proj,
+      youPos: rawPos,
+      route: {
+        ...trip,
+        lngLats: [[rawLL.longitude, rawLL.latitude], ...proj.remainingCoords],
+      },
+    };
+  }
+  return { proj: null, youPos: rawPos, route: trip };
+}
+
 /** Resolves a space's `[longitude, latitude]`, supporting both backend slots and demo seed spaces. */
 export function spaceLngLat(sp) {
   if (!sp) return [DEFAULT_REGION.longitude, DEFAULT_REGION.latitude];

@@ -1,4 +1,5 @@
 const MIN = 6e4;
+const ALERT_DURATION_MS = 30 * MIN;
 const HOUR = 60 * MIN;
 const DAY = 24 * HOUR;
 const START = 18 * HOUR + 12 * MIN;
@@ -14,8 +15,8 @@ function hmCeil(ms) {
   return hm(Math.ceil(ms / MIN) * MIN);
 }
 function mmss(ms) {
-  const s = Math.max(0, Math.round(ms / 1e3));
-  return `${Math.floor(s / 60)}:${pad(s % 60)}`;
+  const s = Math.max(0, Math.ceil(ms / 1e3));
+  return `${pad(Math.floor(s / 60))}:${pad(s % 60)}`;
 }
 const WEEKDAYS_EN = ["Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday", "Monday"];
 const WEEKDAYS_DE = ["Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag", "Montag"];
@@ -44,6 +45,7 @@ function at(h, m, dayOffset = 0) {
   return dayOffset * DAY + h * HOUR + m * MIN;
 }
 export {
+  ALERT_DURATION_MS,
   DAY,
   HOUR,
   MIN,

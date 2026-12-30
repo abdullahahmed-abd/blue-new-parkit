@@ -1,6 +1,7 @@
 import { authorizedPost } from './apiClient';
 import { cleanStreet, validateCoordinates } from './parkitApi';
 import { haversineMeters } from '../lib/geoCoords';
+import { ALERT_DURATION_MS } from '../lib/clock';
 
 /**
  * @typedef {import('./parkitApi').ParkingSlot} ParkingSlot
@@ -200,22 +201,36 @@ export function createAlerts({ publish, fail }) {
       const same = session?.sessionId === result.sessionId;
       const center = point(result);
       if (!same) slots.clear();
+      // Restoring a session must not restart its 30-minute countdown.
+      const previous = same && !target ? session : null;
+      const now = Date.now();
+      const start = Date.parse(result.startedAt ?? previous?.startedAt);
+      const startedMs = Number.isFinite(start) ? Math.min(start, now) : now;
+      const expiresMs = Math.min(
+        Date.parse(result.expiresAt),
+        startedMs + ALERT_DURATION_MS,
+        previous ? Date.parse(previous.expiresAt) : Infinity,
+      );
       session = {
         ...center,
         sessionId: result.sessionId,
         status: result.status,
-        startedAt: result.startedAt ?? (same ? session.startedAt : null),
+        startedAt: new Date(startedMs).toISOString(),
         radiusMeters: result.radiusMeters ?? 400,
-        expiresAt: result.expiresAt,
+        expiresAt: new Date(expiresMs).toISOString(),
         follow: same && !target ? session.follow : follow,
       };
       gate = { origin: session, after: Date.now() + 6000 };
       clearTimeout(expiryTimer);
-      const remaining = Date.parse(session.expiresAt) - Date.now();
+      const remaining = expiresMs - Date.now();
       if (remaining <= 0) return reset();
       expiryTimer = setTimeout(() => stop(true), remaining);
       merge(result.initialAvailableSlots);
-      publish(session, [...slots.values()], target ? { home: true } : null);
+      publish(
+        session,
+        [...slots.values()],
+        target ? { armed: true } : (!same ? { restored: true } : null),
+      );
     } catch (err) {
       if (current !== revision) return;
       if (!target && inactive(err)) reset();

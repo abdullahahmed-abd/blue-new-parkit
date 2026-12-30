@@ -1,7 +1,7 @@
 import { createAlerts } from "../services/searchAlerts";
 import { create } from "zustand";
 import { createContext, useContext, useEffect, useMemo, useState } from "react";
-import { DAY, HOUR, MIN, START, at, demoNow } from "../lib/clock";
+import { ALERT_DURATION_MS, DAY, HOUR, MIN, START, at, demoNow } from "../lib/clock";
 import { atNo, dist, houseNear, netPt, pointAlong, route as findRoute, snap, streetById } from "./geo";
 import {
   DRIVE_SPEED,
@@ -295,10 +295,119 @@ function fetchAndApplyLiveRoute(p, spaceId, fromLL, toLL, { isReroute = false, r
   });
 }
 
-function handleLiveNavigationGps(p, coords) {
-  const ph = useStore.getState().phones[p];
-  if (!ph?.route || !ph.route.isLiveRoute) return;
-  const r = ph.route;
+async function fetchAndApplyLiveWalkRoute(p, fromLL, { isReroute = false, retryCount = 0, seq = null } = {}) {
+  const mySeq = seq ?? ++walkReqSeq;
+  try {
+    const res = await operateWalkToCar(fromLL.latitude, fromLL.longitude);
+    if (mySeq !== walkReqSeq) return false;
+    const norm = normalizeRouteResponse(res);
+    const curPh = useStore.getState().phones[p];
+    const latestGps = curPh?.gps ?? fromLL;
+    const pkLL = curPh?.walk?.to ? posToLatLon(curPh.walk.to) : (curPh?.parked?.pos ? posToLatLon(curPh.parked.pos) : fromLL);
+    const straightFallbackDist = haversineMeters(fromLL.latitude, fromLL.longitude, pkLL.latitude, pkLL.longitude);
+    const syncedParked = res?.parkedCar
+      ? mapBackendParkedCar(
+          res.parkedCar,
+          norm?.distance ?? straightFallbackDist,
+          norm?.duration ? Math.max(1, Math.round(norm.duration / 60)) : curPh?.parked?.walkMinutes,
+          curPh?.parked
+        )
+      : curPh?.parked;
+    const targetLL = syncedParked ? posToLatLon(syncedParked.pos) : pkLL;
+    const straightCoords = [[fromLL.longitude, fromLL.latitude], [targetLL.longitude, targetLL.latitude]];
+    const nextCoords = norm && norm.coordinates.length >= 2 ? norm.coordinates : straightCoords;
+    const curLL = posToLatLon(latestGps);
+    const proj = projectPointOntoRoute(curLL, nextCoords);
+    const straightRem = haversineMeters(curLL.latitude, curLL.longitude, targetLL.latitude, targetLL.longitude);
+    const nextRem = proj ? Math.max(proj.remainingMeters, straightRem) : (norm?.distance ?? straightRem);
+
+    setPh(p, (q) => {
+      if (!q.walk) return {};
+      const prevCount = q.walk.rerouteCount ?? 0;
+      const prevCooldown = q.walk.rerouteCooldownMs ?? REROUTE_CONFIG.INITIAL_COOLDOWN_MS;
+      const nextCount = isReroute ? prevCount + 1 : prevCount;
+      const nextCooldown = isReroute
+        ? Math.min(REROUTE_CONFIG.MAX_COOLDOWN_MS, Math.round(prevCooldown * REROUTE_CONFIG.COOLDOWN_MULTIPLIER))
+        : prevCooldown;
+      return {
+        ...(syncedParked ? { parked: syncedParked } : {}),
+        walk: {
+          ...q.walk,
+          from: latestGps,
+          to: targetLL,
+          lngLats: nextCoords,
+          apiDistance: norm && norm.distance > 0 ? norm.distance : straightFallbackDist,
+          apiDuration: norm && norm.duration > 0 ? norm.duration : straightFallbackDist / WALK_SPEED,
+          isFallback: Boolean(norm?.isFallback),
+          fallbackMessage: norm?.isFallback ? norm.message : null,
+          remainingMeters: nextRem,
+          minRemainingMeters: nextRem,
+          pendingDeviation: null,
+          pendingWrongWay: null,
+          crossTrackMeters: proj ? proj.crossTrackMeters : 0,
+          snappedCoord: proj ? proj.snappedCoord : null,
+          routeBearing: proj ? proj.segmentBearing : q.walk.routeBearing,
+          loadingWalk: false,
+          rerouting: false,
+          walkError: null,
+          rerouteCount: nextCount,
+          rerouteCooldownMs: nextCooldown,
+          lastRerouteAt: isReroute ? Date.now() : (q.walk.lastRerouteAt ?? 0),
+        },
+      };
+    });
+    return true;
+  } catch (err) {
+    if (mySeq !== walkReqSeq) return false;
+    if (err instanceof ApiError && err.status === 404 && err.error === "Car Not Found") {
+      setPh(p, () => ({
+        parked: null,
+        walk: null,
+        carTooFarError: null,
+        nav: ["home"],
+        dir: -1,
+      }));
+      actions.toast(p, L("No active parked car found.", "Kein geparktes Auto gefunden."));
+      return false;
+    }
+    const shouldRetry =
+      (err instanceof ApiError && err.status >= 500) ||
+      err?.name === "AbortError" ||
+      /network/i.test(err?.message || "");
+    const activeWalk = useStore.getState().phones[p]?.walk;
+    if (isReroute && shouldRetry && retryCount < REROUTE_CONFIG.ROUTE_MAX_RETRIES && activeWalk?.isLiveRoute) {
+      const delayMs = 1500 * (retryCount + 1);
+      return new Promise((resolve) => {
+        setTimeout(() => {
+          if (mySeq !== walkReqSeq) {
+            resolve(false);
+            return;
+          }
+          resolve(fetchAndApplyLiveWalkRoute(p, fromLL, { isReroute, retryCount: retryCount + 1, seq: mySeq }));
+        }, delayMs);
+      });
+    }
+    const errMsg = err instanceof ApiError && err.error === "Invalid Coordinates"
+      ? L("Valid GPS location required for walking directions.", "Gültiges GPS-Signal für den Fußweg erforderlich.")
+      : L("Could not calculate walking route. Please try again.", "Fußweg konnte nicht berechnet werden. Bitte erneut versuchen.");
+    setPh(p, (q) => ({
+      walk: q.walk
+        ? {
+            ...q.walk,
+            loadingWalk: false,
+            rerouting: false,
+            ...(isReroute
+              ? { rerouteCooldownMs: REROUTE_CONFIG.FAILURE_COOLDOWN_MS, lastRerouteAt: Date.now() }
+              : { walkError: errMsg }),
+          }
+        : q.walk,
+    }));
+    if (!isReroute) actions.toast(p, errMsg);
+    return false;
+  }
+}
+
+function evaluateLiveTripFix(r, coords, { arriveDistanceM = REROUTE_CONFIG.MIN_DISTANCE_TO_DEST_M, disableReroute = false } = {}) {
   const nowReal = typeof coords.timestamp === "number" && Number.isFinite(coords.timestamp)
     ? Date.now()
     : Date.now();
@@ -310,9 +419,8 @@ function handleLiveNavigationGps(p, coords) {
   const proj = projectPointOntoRoute(coords, r.lngLats);
   const rem = proj ? Math.max(proj.remainingMeters, straightRem) : straightRem;
   const cross = proj ? proj.crossTrackMeters : straightRem;
-  const shouldArrive = straightRem <= REROUTE_CONFIG.MIN_DISTANCE_TO_DEST_M && !r.arrivedAt;
+  const shouldArrive = straightRem <= arriveDistanceM && !r.arrivedAt;
 
-  // Estimate speed if native GPS did not supply it
   let effSpeed = typeof coords.speed === "number" && Number.isFinite(coords.speed) && coords.speed >= 0
     ? coords.speed
     : null;
@@ -332,53 +440,42 @@ function handleLiveNavigationGps(p, coords) {
   const hadSignalLoss = Boolean(r.lastNavFixAt && nowReal - r.lastNavFixAt > REROUTE_CONFIG.GPS_SIGNAL_LOSS_GAP_MS);
   const isLowAccuracyFix = acc !== null && acc > REROUTE_CONFIG.MAX_ACCURACY_FOR_REROUTE_M;
 
-  // Rule 1: Skip reroute evaluation when accuracy > 40m or after > 5s GPS signal loss (blue dot updates cleanly)
   if (hadSignalLoss || isLowAccuracyFix) {
-    setPh(p, (q) =>
-      q.route && q.route.spaceId === r.spaceId
-        ? {
-          route: {
-            ...q.route,
-            remainingMeters: rem,
-            crossTrackMeters: cross,
-            snappedCoord: proj ? proj.snappedCoord : null,
-            routeBearing: proj ? proj.segmentBearing : q.route.routeBearing,
-            lastNavFixAt: nowReal,
-            lastNavFixCoord: fixCoord,
-            ...(shouldArrive ? { arrivedAt: nowOf() } : {})
-          }
-        }
-        : {}
-    );
-    return;
+    return {
+      shouldReroute: false,
+      toLL,
+      patch: {
+        remainingMeters: rem,
+        crossTrackMeters: cross,
+        snappedCoord: proj ? proj.snappedCoord : null,
+        routeBearing: proj ? proj.segmentBearing : r.routeBearing,
+        lastNavFixAt: nowReal,
+        lastNavFixCoord: fixCoord,
+        ...(shouldArrive ? { arrivedAt: nowOf() } : {})
+      }
+    };
   }
 
-  // Rule 4: Stationary speed guard (skip drift checks when < 1 m/s and cross < 50m)
   const isStationaryDrift = effSpeed !== null &&
     effSpeed < REROUTE_CONFIG.STATIONARY_SPEED_MPS &&
     cross < REROUTE_CONFIG.HARD_DEVIATION_M;
 
   if (isStationaryDrift) {
-    setPh(p, (q) =>
-      q.route && q.route.spaceId === r.spaceId
-        ? {
-          route: {
-            ...q.route,
-            remainingMeters: rem,
-            crossTrackMeters: cross,
-            snappedCoord: proj ? proj.snappedCoord : null,
-            routeBearing: proj ? proj.segmentBearing : q.route.routeBearing,
-            lastNavFixAt: nowReal,
-            lastNavFixCoord: fixCoord,
-            ...(shouldArrive ? { arrivedAt: nowOf() } : {})
-          }
-        }
-        : {}
-    );
-    return;
+    return {
+      shouldReroute: false,
+      toLL,
+      patch: {
+        remainingMeters: rem,
+        crossTrackMeters: cross,
+        snappedCoord: proj ? proj.snappedCoord : null,
+        routeBearing: proj ? proj.segmentBearing : r.routeBearing,
+        lastNavFixAt: nowReal,
+        lastNavFixCoord: fixCoord,
+        ...(shouldArrive ? { arrivedAt: nowOf() } : {})
+      }
+    };
   }
 
-  // Rule 2 & 3: 3-layer off-route detection + wrong-way / backtracking
   const softThreshold = computeSoftThreshold(acc);
   let nextPendingDev = null;
   let softDistCap = false;
@@ -426,7 +523,6 @@ function handleLiveNavigationGps(p, coords) {
       movedWW > REROUTE_CONFIG.WRONG_WAY_DISTANCE_CAP_M;
   }
 
-  // Rule 5: Settle gate for first 3s or until accuracy <= 30m (Layer B stays active)
   const isTimeSettled = nowReal - (r.startedRealAt ?? nowReal) >= REROUTE_CONFIG.INITIAL_SETTLE_MS;
   const isAccSettled = acc === null || acc <= REROUTE_CONFIG.SETTLE_MAX_ACCURACY_M;
   const isSettled = isTimeSettled && isAccSettled;
@@ -441,7 +537,6 @@ function handleLiveNavigationGps(p, coords) {
     else if (isHardWrongWay || isSoftWrongWayConfirmed) rerouteReason = "wrong-way";
   }
 
-  // Rule 8: Reset session reroute cap after 5 minutes
   let rerouteCount = r.rerouteCount ?? 0;
   let rerouteCooldownMs = r.rerouteCooldownMs ?? REROUTE_CONFIG.INITIAL_COOLDOWN_MS;
   if (
@@ -453,7 +548,6 @@ function handleLiveNavigationGps(p, coords) {
     rerouteCooldownMs = REROUTE_CONFIG.INITIAL_COOLDOWN_MS;
   }
 
-  // Rule 6: Cooldown & Layer B exception
   const lastFromLL = r.from ? posToLatLon(r.from) : null;
   const movedSinceLastRoute = lastFromLL
     ? haversineMeters(coords.latitude, coords.longitude, lastFromLL.latitude, lastFromLL.longitude)
@@ -465,76 +559,112 @@ function handleLiveNavigationGps(p, coords) {
     effectiveCooldown = Math.min(effectiveCooldown, REROUTE_CONFIG.HARD_MAX_COOLDOWN_MS);
   }
   const cooldownElapsed = rerouteCount === 0 || (nowReal - (r.lastRerouteAt ?? 0) >= effectiveCooldown);
-  const initialStuckOverride = r.loadingRoute &&
+  const isLoading = Boolean(r.loadingRoute || r.loadingWalk);
+  const initialStuckOverride = isLoading &&
     movedSinceLastRoute > REROUTE_CONFIG.STUCK_INITIAL_MOVE_M &&
     nowReal - (r.startedRealAt ?? nowReal) >= REROUTE_CONFIG.STUCK_INITIAL_OVERRIDE_MS;
 
   const canReroute =
+    !disableReroute &&
     proj &&
-    (!r.loadingRoute || initialStuckOverride) &&
+    (!isLoading || initialStuckOverride) &&
     !r.rerouting &&
     rerouteCount < REROUTE_CONFIG.MAX_REROUTES_PER_SESSION &&
     Boolean(rerouteReason) &&
-    straightRem > REROUTE_CONFIG.MIN_DISTANCE_TO_DEST_M &&
+    straightRem > arriveDistanceM &&
     cooldownElapsed;
 
   if (canReroute) {
-    console.log("[Parkit][Reroute]", {
-      reason: rerouteReason,
-      cross: Number(cross.toFixed(1)),
-      accuracy: acc,
-      speed: effSpeed !== null ? Number(effSpeed.toFixed(2)) : null,
-      rerouteCount
-    });
-    setPh(p, (q) =>
-      q.route && q.route.spaceId === r.spaceId
-        ? {
-          route: {
-            ...q.route,
-            remainingMeters: rem,
-            minRemainingMeters: nextMinRem,
-            crossTrackMeters: cross,
-            snappedCoord: proj ? proj.snappedCoord : null,
-            routeBearing: proj ? proj.segmentBearing : q.route.routeBearing,
-            lastNavFixAt: nowReal,
-            lastNavFixCoord: fixCoord,
-            pendingDeviation: null,
-            pendingWrongWay: null,
-            loadingRoute: false,
-            rerouting: true,
-            rerouteCount,
-            rerouteCooldownMs,
-            lastRerouteAt: nowReal,
-            ...(shouldArrive ? { arrivedAt: nowOf() } : {})
-          }
-        }
-        : {}
-    );
-    fetchAndApplyLiveRoute(p, r.spaceId, coords, toLL, { isReroute: true });
-    return;
+    return {
+      shouldReroute: true,
+      rerouteReason,
+      cross,
+      acc,
+      effSpeed,
+      rerouteCount,
+      toLL,
+      patch: {
+        remainingMeters: rem,
+        minRemainingMeters: nextMinRem,
+        crossTrackMeters: cross,
+        snappedCoord: proj ? proj.snappedCoord : null,
+        routeBearing: proj ? proj.segmentBearing : r.routeBearing,
+        lastNavFixAt: nowReal,
+        lastNavFixCoord: fixCoord,
+        pendingDeviation: null,
+        pendingWrongWay: null,
+        loadingRoute: false,
+        loadingWalk: false,
+        rerouting: true,
+        rerouteCount,
+        rerouteCooldownMs,
+        lastRerouteAt: nowReal,
+        ...(shouldArrive ? { arrivedAt: nowOf() } : {})
+      }
+    };
   }
 
-  setPh(p, (q) =>
-    q.route && q.route.spaceId === r.spaceId
-      ? {
-        route: {
-          ...q.route,
-          remainingMeters: rem,
-          minRemainingMeters: nextMinRem,
-          crossTrackMeters: cross,
-          snappedCoord: proj ? proj.snappedCoord : null,
-          routeBearing: proj ? proj.segmentBearing : q.route.routeBearing,
-          lastNavFixAt: nowReal,
-          lastNavFixCoord: fixCoord,
-          pendingDeviation: nextPendingDev,
-          pendingWrongWay: nextPendingWW,
-          rerouteCount,
-          rerouteCooldownMs,
-          ...(shouldArrive ? { arrivedAt: nowOf() } : {})
-        }
-      }
-      : {}
-  );
+  return {
+    shouldReroute: false,
+    toLL,
+    patch: {
+      remainingMeters: rem,
+      minRemainingMeters: nextMinRem,
+      crossTrackMeters: cross,
+      snappedCoord: proj ? proj.snappedCoord : null,
+      routeBearing: proj ? proj.segmentBearing : r.routeBearing,
+      lastNavFixAt: nowReal,
+      lastNavFixCoord: fixCoord,
+      pendingDeviation: nextPendingDev,
+      pendingWrongWay: nextPendingWW,
+      rerouteCount,
+      rerouteCooldownMs,
+      ...(shouldArrive ? { arrivedAt: nowOf() } : {})
+    }
+  };
+}
+
+function handleLiveNavigationGps(p, coords) {
+  const ph = useStore.getState().phones[p];
+  if (!ph?.route || !ph.route.isLiveRoute) return;
+  const r = ph.route;
+  const ev = evaluateLiveTripFix(r, coords, { arriveDistanceM: REROUTE_CONFIG.MIN_DISTANCE_TO_DEST_M });
+  if (ev.shouldReroute) {
+    console.log("[Parkit][Reroute]", {
+      reason: ev.rerouteReason,
+      cross: Number(ev.cross.toFixed(1)),
+      accuracy: ev.acc,
+      speed: ev.effSpeed !== null ? Number(ev.effSpeed.toFixed(2)) : null,
+      rerouteCount: ev.rerouteCount
+    });
+    setPh(p, (q) => (q.route && q.route.spaceId === r.spaceId ? { route: { ...q.route, ...ev.patch } } : {}));
+    fetchAndApplyLiveRoute(p, r.spaceId, coords, ev.toLL, { isReroute: true });
+    return;
+  }
+  setPh(p, (q) => (q.route && q.route.spaceId === r.spaceId ? { route: { ...q.route, ...ev.patch } } : {}));
+}
+
+function handleLiveWalkGps(p, coords) {
+  const ph = useStore.getState().phones[p];
+  if (!ph?.walk || !ph.walk.isLiveRoute) return;
+  const w = ph.walk;
+  const ev = evaluateLiveTripFix(w, coords, {
+    arriveDistanceM: 50,
+    disableReroute: Boolean(w.isFallback),
+  });
+  if (ev.shouldReroute) {
+    console.log("[Parkit][WalkReroute]", {
+      reason: ev.rerouteReason,
+      cross: Number(ev.cross.toFixed(1)),
+      accuracy: ev.acc,
+      speed: ev.effSpeed !== null ? Number(ev.effSpeed.toFixed(2)) : null,
+      rerouteCount: ev.rerouteCount
+    });
+    setPh(p, (q) => (q.walk ? { walk: { ...q.walk, ...ev.patch } } : {}));
+    fetchAndApplyLiveWalkRoute(p, coords, { isReroute: true });
+    return;
+  }
+  setPh(p, (q) => (q.walk ? { walk: { ...q.walk, ...ev.patch } } : {}));
 }
 
 function makeWorld(demoMs = START, variant = "default", speed = 1) {
@@ -552,6 +682,7 @@ const defaultPhone = () => ({
   authBusy: false,
   bootstrapped: false,
   upgradeModal: null,
+  stopAlertModal: false,
   gps: null,
   ...vehicleSelection(null),
   perms: { loc: "unset", notif: "unset", motion: "unset" },
@@ -664,16 +795,25 @@ async function resolveEventStreet(coords, { slot, spaces, selectedRoad, route, p
   // Map slots use .street for an internal graph ID, never for the API.
   const known = cleanStreet(parkedStreet) ||
     (samePoint(coords, slot) && cleanStreet(slot.streetName)) ||
-    cleanStreet(route?.streetName);
+    (samePoint(coords, route?.to) && cleanStreet(route?.streetName)) ||
+    (!route?.to && cleanStreet(route?.streetName));
   if (known) return known;
   // A direct PARK or LEAVE might not have a route or a slot ID.
-  const matchingSlot = spaces.find(sp => sp.isBackend && sp.streetName &&
-    sp.latitude === coords.latitude && sp.longitude === coords.longitude);
+  const matchingSlot = spaces.find(
+    (sp) => sp.isBackend && cleanStreet(sp.streetName) && samePoint(coords, sp),
+  );
   const road = cleanStreet(matchingSlot?.streetName) || streetAt(coords, selectedRoad);
   if (road) return road;
   const { latitude, longitude } = coords;
   await resolveAreaName(latitude, longitude, { requireRoad: true });
-  return cleanStreet(getCachedStreet(latitude, longitude));
+  const resolved = cleanStreet(getCachedStreet(latitude, longitude));
+  if (!resolved) {
+    console.warn('[Parkit][ParkingEvent] Street could not be resolved for coordinates; sending null', {
+      latitude,
+      longitude,
+    });
+  }
+  return resolved;
 }
 
 function mapBackendParkedCar(parkedCar, distanceMeters = null, walkMinutes = null, prevParked = null, savedStreet = null) {
@@ -995,6 +1135,10 @@ function tick() {
   }
   for (const id of ["A", "B"]) {
     const ph = useStore.getState().phones[id];
+    if (ph.watch && !ph.alertSession && top(ph) === "armed" && now - ph.watch.since >= ALERT_DURATION_MS) {
+      actions.stopWatching(id);
+      continue;
+    }
     if (ph.route) {
       const info = tripInfo(ph.route, now, DRIVE_SPEED, ph.gps);
       if (info.arrived && !ph.route.arrivedAt) {
@@ -1036,27 +1180,58 @@ function combineSlots(base, extra) {
   return [...byId.values()];
 }
 
+function refreshMapSlots(p) {
+  const ph = useStore.getState().phones[p];
+  if (ph.selectedSavedPlaceId) return actions.selectSavedPlace(p, ph.selectedSavedPlaceId);
+  const fallbackCoords =
+    ph.selectedRoad ??
+    (!hasValidCoords(ph.gps) && hasValidCoords(ph.alertSession) ? ph.alertSession : null);
+  return actions.fetchNearbySlots(p, fallbackCoords, { force: true });
+}
+
 const alerts = createAlerts({
   fail: err => actions.toast("A", errorMessageForUser(err), {tone:"error"}),
   publish(session, slots, event) {
     const ph = useStore.getState().phones.A;
     if (!session && !ph.alertSession) return;
     const changed = session?.sessionId !== ph.alertSession?.sessionId;
+    const returnToMap = !session && top(ph) === "armed";
     const pins = slots.map(slot => ({ ...mapBackendSlot(slot, nowOf(), ph.reported), alertPin: true }));
     setWorld(w => ({
-      spaces: combineSlots(w.spaces.filter(x => !x.alertPin || ph.route?.spaceId === x.id), pins)
+      // Keep the last live pins visible until the map refresh replaces them.
+      spaces: returnToMap
+        ? w.spaces.filter(x => x.isBackend).map(x => x.alertPin ? { ...x, alertPin: false } : x)
+        : combineSlots(w.spaces.filter(x => !x.alertPin || ph.route?.spaceId === x.id), pins)
     }));
-    setPh("A", q => ({
-      alertSession:session,
-      ...(changed ? {alertSpot:null, ...(q.toast?.alertId ? {toast:null} : {})} : {}),
-      ...(event?.home ? {nav:["home"],sheet:null,route:null} : {}),
-      ...(event?.spot ? {alertSpot:event.spot,toast:{
-        alertId:event.spot.id,at:Date.now(),
-        title:L("Parking available","Parkplatz frei"),
-        msg:L("Tap for directions","Tippen zum Navigieren") +
-          (Number.isFinite(event.spot.distanceMeters) ? " - "+event.spot.distanceMeters+" m" : "")
-      }} : {})
-    }));
+    setPh("A", q => {
+      const openRestoredArmed = Boolean(
+        event?.restored &&
+        q.nav.length === 1 &&
+        top(q) === "home" &&
+        !q.route &&
+        !q.walk &&
+        !q.sheet
+      );
+      return {
+        alertSession: session,
+        ...(changed ? { alertSpot: null, ...(q.toast?.alertId ? { toast: null } : {}) } : {}),
+        ...(!session ? { stopAlertModal: false } : {}),
+        // User-initiated START_SEARCH or cold-start restore on home opens the 30-min Alert Armed screen.
+        ...(event?.armed || openRestoredArmed ? { nav: ["home", "armed"], dir: 1, sheet: null, route: null } : {}),
+        ...(!session && q.nav.includes("armed") ? {
+          nav: returnToMap ? ["home"] : q.nav.filter(screen => screen !== "armed"),
+          dir: -1,
+        } : {}),
+        ...(event?.home ? { nav: ["home"], sheet: null, route: null } : {}),
+        ...(event?.spot ? { alertSpot: event.spot, toast: {
+          alertId: event.spot.id, at: Date.now(),
+          title: L("Parking available", "Parkplatz frei"),
+          msg: L("Tap for directions", "Tippen zum Navigieren") +
+            (Number.isFinite(event.spot.distanceMeters) ? " - " + event.spot.distanceMeters + " m" : "")
+        } } : {})
+      };
+    });
+    if (returnToMap) refreshMapSlots("A");
   }
 });
 
@@ -1092,8 +1267,7 @@ const actions = {
       const savedPinned = Array.isArray(session.pinnedPlaceIds) ? session.pinnedPlaceIds : null;
       lastPersistedGps = cachedGps;
 
-      setPh(p, (q) => ({
-        bootstrapped: true,
+      setPh(p, () => ({
         auth: isReg ? "google" : "guest",
         accountType: session.accountType ?? "GUEST",
         userId: session.userId ?? null,
@@ -1102,8 +1276,27 @@ const actions = {
         pinnedPlaceIds: savedPinned,
         intro: true,
         ...(cachedGps ? { pos: cachedGps } : {}),
-        // Guest or Registered users reopening the closed app land directly on the Map screen ('home')
-        nav: ["home"],
+      }));
+
+      // Resolve any active 30-min alert before dismissing the splash P icon so the map never flashes first.
+      if (p === "A") {
+        let alertCheckTimer = null;
+        try {
+          await Promise.race([
+            actions.alerts.sync(),
+            new Promise((resolve) => {
+              alertCheckTimer = setTimeout(resolve, 2500);
+            }),
+          ]);
+        } finally {
+          if (alertCheckTimer) clearTimeout(alertCheckTimer);
+        }
+      }
+
+      const hasActiveAlert = Boolean(useStore.getState().phones[p]?.alertSession);
+      setPh(p, () => ({
+        bootstrapped: true,
+        nav: hasActiveAlert ? ["home", "armed"] : ["home"],
         dir: 1
       }));
 
@@ -1321,6 +1514,7 @@ const actions = {
     });
     if (p === "A" && hasValidCoords(coords)) alerts.move(coords);
     handleLiveNavigationGps(p, coords);
+    handleLiveWalkGps(p, coords);
     if (
       !lastPersistedGps ||
       haversineMeters(
@@ -1334,7 +1528,7 @@ const actions = {
       saveSessionPatch({ lastGps: lastPersistedGps }).catch(() => {});
     }
     const curPh = useStore.getState().phones[p];
-    if (curPh?.route?.isLiveRoute || curPh?.selectedSavedPlaceId || curPh?.selectedRoad) return;
+    if (curPh?.route?.isLiveRoute || curPh?.walk?.isLiveRoute || curPh?.selectedSavedPlaceId || curPh?.selectedRoad) return;
     const movedSinceFetch = !lastSlotsFetchCoords
       || haversineMeters(
         coords.latitude,
@@ -1965,16 +2159,7 @@ const actions = {
         setPh(p, () => ({ settingsBusy: false }));
       }
     }
-    const curPh = useStore.getState().phones[p];
-    if (k === "dist") {
-      if (curPh?.selectedSavedPlaceId) {
-        actions.selectSavedPlace(p, curPh.selectedSavedPlaceId);
-      } else if (curPh?.selectedRoad) {
-        actions.fetchNearbySlots(p, curPh.selectedRoad, { force: true });
-      } else {
-        actions.fetchNearbySlots(p, null, { force: true });
-      }
-    }
+    if (k === "dist") refreshMapSlots(p);
   },
   async setLanguage(p, langCode) {
     const norm = langCode === "de" || String(langCode).toUpperCase() === "DEUTSCH" ? "de" : "en";
@@ -2049,7 +2234,19 @@ const actions = {
     setPh(p, (ph) => ({ watch: { since: now, street: ph.target ?? "venloer", pings: 0 }, nav: [...ph.nav, "armed"], dir: 1, sheet: null }));
   },
   stopWatching(p) {
-    setPh(p, (ph) => ({ watch: null, ping: null, nav: ph.nav.includes("home") ? ph.nav.slice(0, ph.nav.lastIndexOf("home") + 1) : ["home"], dir: -1 }));
+    const current = useStore.getState().phones[p];
+    if (p === "A" && current.alertSession) {
+      const stopping = alerts.stop();
+      if (top(current) === "home") refreshMapSlots(p);
+      return stopping;
+    }
+    setPh(p, (ph) => ({ watch: null, ping: null, stopAlertModal: false, nav: ph.nav.includes("home") ? ph.nav.slice(0, ph.nav.lastIndexOf("home") + 1) : ["home"], dir: -1 }));
+  },
+  openStopAlertModal(p) {
+    setPh(p, () => ({ stopAlertModal: true }));
+  },
+  closeStopAlertModal(p) {
+    setPh(p, () => ({ stopAlertModal: false }));
   },
   skipPing(p) {
     setPh(p, (ph) => ({ ping: null, nav: ph.nav.slice(0, -1), dir: -1 }));
@@ -2139,10 +2336,16 @@ const actions = {
     fetchAndApplyLiveRoute(p, ph.route.spaceId, fromLL, toLL, { isReroute: true });
   },
   cancelRoute(p) {
+    routeReqSeq += 1;
+    const cur = useStore.getState().phones[p];
+    const isAuth = Boolean(cur && cur.auth !== "none");
     setPh(p, (ph) => {
-      const i = ph.nav.lastIndexOf("list");
+      const i = ph.alertSession ? -1 : ph.nav.lastIndexOf("list");
       return { route: null, ping: null, nav: i >= 0 ? ph.nav.slice(0, i + 1) : ["home"], dir: -1 };
     });
+    if (isAuth) {
+      refreshMapSlots(p);
+    }
   },
   /** Arrived and the space is there: ask whether you have parked. */
   async parkHere(p) {
@@ -2525,78 +2728,63 @@ const actions = {
         from: fromLL,
         to: pkLL,
         startedAt: nowOf(useStore.getState()),
+        startedRealAt: Date.now(),
         arrivedAt: null,
         isLiveRoute: true,
         loadingWalk: true,
+        rerouting: false,
+        rerouteCount: 0,
+        rerouteCooldownMs: REROUTE_CONFIG.INITIAL_COOLDOWN_MS,
+        lastRerouteAt: 0,
+        pendingDeviation: null,
+        pendingWrongWay: null,
+        lastNavFixAt: null,
+        lastNavFixCoord: null,
         walkError: null,
         isFallback: false,
         fallbackMessage: null,
         lngLats: straightCoords,
         apiDistance: straightDist,
         apiDuration: straightDist / WALK_SPEED,
+        minRemainingMeters: straightDist,
       },
       nav: top(q) === "walk" ? q.nav : [...q.nav, "walk"],
       dir: 1,
     }));
 
     actions.startLocationTracking(p);
-
-    try {
-      const res = await operateWalkToCar(fromLL.latitude, fromLL.longitude);
-      if (mySeq !== walkReqSeq) return false;
-      const norm = normalizeRouteResponse(res);
-      const curPh = useStore.getState().phones[p];
-      const latestGps = curPh?.gps ?? fromLL;
-      const syncedParked = res?.parkedCar
-        ? mapBackendParkedCar(
-            res.parkedCar,
-            norm?.distance ?? straightDist,
-            norm?.duration ? Math.max(1, Math.round(norm.duration / 60)) : curPh?.parked?.walkMinutes,
-            curPh?.parked
-          )
-        : curPh?.parked;
-      const targetLL = syncedParked ? posToLatLon(syncedParked.pos) : pkLL;
-
-      setPh(p, (q) => ({
-        ...(syncedParked ? { parked: syncedParked } : {}),
-        walk: q.walk
-          ? {
-              ...q.walk,
-              from: latestGps,
-              to: targetLL,
-              lngLats: norm && norm.coordinates.length >= 2 ? norm.coordinates : straightCoords,
-              apiDistance: norm && norm.distance > 0 ? norm.distance : straightDist,
-              apiDuration: norm && norm.duration > 0 ? norm.duration : straightDist / WALK_SPEED,
-              isFallback: Boolean(norm?.isFallback),
-              fallbackMessage: norm?.isFallback ? norm.message : null,
-              loadingWalk: false,
-              walkError: null,
-            }
-          : q.walk,
-      }));
-      return true;
-    } catch (err) {
-      if (mySeq !== walkReqSeq) return false;
-      if (err instanceof ApiError && err.status === 404 && err.error === "Car Not Found") {
-        setPh(p, () => ({
-          parked: null,
-          walk: null,
-          carTooFarError: null,
-          nav: ["home"],
-          dir: -1,
-        }));
-        actions.toast(p, L("No active parked car found.", "Kein geparktes Auto gefunden."));
-        return false;
-      }
-      const errMsg = err instanceof ApiError && err.error === "Invalid Coordinates"
-        ? L("Valid GPS location required for walking directions.", "Gültiges GPS-Signal für den Fußweg erforderlich.")
-        : L("Could not calculate walking route. Please try again.", "Fußweg konnte nicht berechnet werden. Bitte erneut versuchen.");
-      setPh(p, (q) => ({
-        walk: q.walk ? { ...q.walk, loadingWalk: false, walkError: errMsg } : q.walk,
-      }));
-      actions.toast(p, errMsg);
-      return false;
-    }
+    return fetchAndApplyLiveWalkRoute(p, fromLL, { isReroute: false, seq: mySeq });
+  },
+  walkRerouteNow(p) {
+    const ph = useStore.getState().phones[p];
+    if (!ph?.walk || !ph.walk.isLiveRoute) return;
+    const fromLL = posToLatLon(ph.gps ?? ph.walk.from);
+    const acc = typeof ph.gps?.accuracy === "number" ? ph.gps.accuracy : null;
+    const speed = typeof ph.gps?.speed === "number" ? ph.gps.speed : null;
+    console.log("[Parkit][WalkReroute]", {
+      reason: "manual",
+      cross: typeof ph.walk.crossTrackMeters === "number" ? Number(ph.walk.crossTrackMeters.toFixed(1)) : null,
+      accuracy: acc,
+      speed: speed !== null ? Number(speed.toFixed(2)) : null,
+      rerouteCount: 0
+    });
+    setPh(p, (q) =>
+      q.walk
+        ? {
+          walk: {
+            ...q.walk,
+            loadingWalk: false,
+            rerouting: true,
+            rerouteCount: 0,
+            rerouteCooldownMs: REROUTE_CONFIG.INITIAL_COOLDOWN_MS,
+            pendingDeviation: null,
+            pendingWrongWay: null,
+            lastRerouteAt: Date.now()
+          }
+        }
+        : {}
+    );
+    fetchAndApplyLiveWalkRoute(p, fromLL, { isReroute: true });
   },
   stopWalk(p) {
     walkReqSeq += 1;
@@ -2808,7 +2996,7 @@ function enter(p, id) {
   const evening = at(18, 31);
   const releasedEvents = (n) => [{ id: 1, at: n + 25e3, kind: "take", spaceId: "sp1", by: "ambient" }];
   const ownSpace = (sp) => sp.map((x) => (x.id === "sp1" ? { ...x, status: "taken", freedAt: null } : x));
-  const watching = (now) => ({ watch: { since: now - 66 * MIN, street: "venloer", pings: 0 } });
+  const watching = (now) => ({ watch: { since: now, street: "venloer", pings: 0 } });
   const withRoute = (now, since) => {
     const sp = makeSpaces(START, "default").find((x) => x.id === "sp1");
     return { route: { spaceId: "sp1", from: YOU0, to: spacePos(sp), startedAt: now - since, arrivedAt: null } };
