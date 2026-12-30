@@ -1,9 +1,9 @@
 import React, { useState } from 'react';
-import { Pressable, Text, View } from 'react-native';
+import { Pressable, Text, TextInput, View } from 'react-native';
 import { ArrowR, Btn, Lbl, Lede, Micro, RowBadge, Seg, Stat, StatRow, TextLink } from '../ui/components';
 import { useT } from '../lib/i18n';
-import { actions, clockControls, enter, streetName, useActs, useNow, usePh, useStore } from '../world/store';
-import { DRIVE_SPEED, ageMin, driveDist, fits, showDist } from '../world/data';
+import { actions, clockControls, enter, useActs, useNow, usePh, useStore } from '../world/store';
+import { DRIVE_SPEED, ageMin, driveDist, fits, showDist, spaceTitle } from '../world/data';
 import { hmCeil, tier } from '../lib/clock';
 import { carById } from '../ui/cars';
 import { SCREENS } from '../flow';
@@ -19,22 +19,92 @@ export function SpaceDetail({ id }) {
   const acts = useActs();
   const ph = usePh();
   const now = useNow();
+  const [reporting, setReporting] = useState(false);
+  const [reason, setReason] = useState('');
+  const [submitting, setSubmitting] = useState(false);
   const sp = useStore((st) => st.world.spaces.find((x) => x.id === id));
   if (!sp) return null;
-  const d = driveDist(ph.pos, sp);
+  const d = driveDist(ph.gps ?? ph.pos, sp);
   const age = ageMin(sp, now);
   const tt = tier(age);
   const eta = (d / DRIVE_SPEED) * 1000;
   const car = carById(ph.car);
   const ok = fits(ph.car, sp);
   const driveMin = Math.max(1, Math.ceil(d / DRIVE_SPEED / 60));
+  const userVeh = typeof ph.userVehicleType === 'string' && ph.userVehicleType.trim() ? ph.userVehicleType.trim().toUpperCase() : null;
+  const slotVeh = typeof sp.vehicleType === 'string' && sp.vehicleType.trim() ? sp.vehicleType.trim().toUpperCase() : null;
+  const isVehMatch = Boolean(userVeh && slotVeh && userVeh === slotVeh);
+  const isGuest = ph.accountType === 'GUEST' || ph.auth === 'guest';
+  const isMySpot = Boolean(ph.userId && sp.userId && sp.userId === ph.userId);
+  const alreadyReported = Array.isArray(ph.reported) && ph.reported.includes(sp.id);
+  const trimmedLen = reason.trim().length;
+  const canSubmitReport = trimmedLen >= 5 && trimmedLen <= 300 && !submitting;
+
+  const quickReasons = [
+    t('Spot is blocked or permanently closed', 'Platz ist blockiert oder gesperrt'),
+    t('Space is not there', 'Platz ist nicht vorhanden'),
+    t('Someone else is already parked', 'Schon jemand geparkt'),
+    t('Parking is not allowed here', 'Parken hier verboten'),
+  ];
+
+  const submitReport = async () => {
+    if (!canSubmitReport) return;
+    setSubmitting(true);
+    try {
+      await acts.reportSlot(sp.id, reason);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  if (reporting) {
+    return (
+      <>
+        <SheetTitle>{t('Report this spot', 'Diesen Platz melden')}</SheetTitle>
+        <Lede size={13.5}>
+          {t('Tell us why this spot is invalid (5 to 300 characters). Reports are sent directly to Parkit.', 'Sag uns, warum dieser Platz ungültig ist (5 bis 300 Zeichen).')}
+        </Lede>
+        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: s(8) }}>
+          {quickReasons.map((qr) => (
+            <Chip key={qr} on={reason === qr} onPress={() => setReason(qr)}>{qr}</Chip>
+          ))}
+        </View>
+        <TextInput
+          value={reason}
+          onChangeText={setReason}
+          maxLength={300}
+          multiline
+          placeholder={t('Describe the issue (5-300 chars)...', 'Grund eingeben (5-300 Zeichen)...')}
+          placeholderTextColor={C.greyLt}
+          style={[
+            body(14, C.ink, { lineHeight: rf(14) * 1.4 }),
+            {
+              minHeight: vs(84),
+              backgroundColor: '#fff',
+              borderWidth: bw(2),
+              borderColor: C.blue,
+              borderRadius: ms(8, 0.4),
+              padding: s(12),
+              textAlignVertical: 'top',
+            },
+          ]}
+        />
+        <Micro>{`${trimmedLen}/300`}</Micro>
+        <Btn kind="cancel" disabled={!canSubmitReport} onPress={submitReport}>
+          {submitting ? t('Submitting...', 'Wird gesendet...') : t('Submit report', 'Meldung senden')}
+        </Btn>
+        <TextLink onPress={() => setReporting(false)}>{t('Back', 'Zurück')}</TextLink>
+      </>
+    );
+  }
+
   return (
     <>
       <SheetTitle>{t('A space near you', 'Ein Platz in deiner Nähe')}</SheetTitle>
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: s(14), paddingVertical: vs(12), paddingHorizontal: s(14), backgroundColor: '#fff', borderWidth: bw(3), borderColor: tt === 'g3' ? C.line : C.blue, borderRadius: ms(10, 0.4) }}>
         <RowBadge dot={tt === 'g1'} />
         <View style={{ flex: 1, minWidth: 0 }}>
-          <Text style={din(16, 1, C.ink)}>{streetName(sp.street)} {sp.no}</Text>
+          <Text style={din(16, 1, C.ink)}>{spaceTitle(sp)}</Text>
           <Text style={[din(11.5, 1.2, C.grey), { marginTop: 3 }]}>{t(sp.landmark[0], sp.landmark[1])}</Text>
         </View>
       </View>
@@ -43,8 +113,31 @@ export function SpaceDetail({ id }) {
         <Stat lbl={t('Away', 'Entfernt')} num={`${showDist(d)} M`} />
         <Stat lbl={t('Drive', 'Fahrt')} num={`${driveMin} MIN`} />
       </StatRow>
-      <Micro>{ok ? t(`Fits your car (${car.label}).`, `Passt für dein Auto (${car.label}).`) : t(`Too tight for your car (${car.label}).`, `Zu eng für dein Auto (${car.label}).`)}</Micro>
+      <Micro>
+        {isVehMatch
+          ? t(`Matches your ${userVeh}.`, `Passt zu deinem ${userVeh}.`)
+          : ok
+            ? t(`Fits your car (${car.label}).`, `Passt für dein Auto (${car.label}).`)
+            : t(`Too tight for your car (${car.label}).`, `Zu eng für dein Auto (${car.label}).`)}
+      </Micro>
       <Btn icon={<ArrowR />} disabled={!ok} onPress={() => acts.takeMeThere(sp.id)}>{t('Take me there', 'Bring mich hin')} · {t('arrive', 'Ankunft')} {hmCeil(now + eta)}</Btn>
+      {!isMySpot ? (
+        <Btn
+          kind="outline"
+          disabled={alreadyReported}
+          onPress={() => {
+            if (isGuest) {
+              acts.promptGoogleUpgrade(
+                t('Reporting a spot requires a Google account. Please sign in with Google first.', 'Zum Melden eines Parkplatzes bitte zuerst mit Google anmelden.'),
+              );
+              return;
+            }
+            setReporting(true);
+          }}
+        >
+          {alreadyReported ? t('Already reported', 'Bereits gemeldet') : t('Report spot', 'Platz melden')}
+        </Btn>
+      ) : null}
       <TextLink onPress={() => acts.sheet(null)}>{t('Close', 'Schließen')}</TextLink>
     </>
   );

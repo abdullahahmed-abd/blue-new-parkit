@@ -1,3 +1,5 @@
 <resources>
     <string name="app_name">Parkit</string>
+    <string name="parking_go">TAKE ME THERE</string>
+    <string name="parking_skip">SKIP THIS ONE</string>
 </resources>

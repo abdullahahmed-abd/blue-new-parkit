@@ -1,9 +1,10 @@
 import React, { useState } from 'react';
-import { Modal, Pressable, Text, View } from 'react-native';
+import { Pressable, Text, View } from 'react-native';
 import { AppleGlyph, ArrowR, B, Btn, BtnText, CarArt, Ico, Lede, Micro, Notice, PSign, Screen, SignBox, Title } from '../ui/components';
 import { Mascot as MascotArt } from '../ui/Mascot';
 import { useT } from '../lib/i18n';
 import { useActs, usePh } from '../world/store';
+import { hasLocationPermission, requestDevicePermissions } from '../services/locationService';
 import { CARS } from '../ui/cars';
 import { C } from '../theme/colors';
 import { bw, ms, rf, s, vs } from '../theme/responsive';
@@ -12,20 +13,20 @@ import { body, din, F } from '../theme/typography';
 export function SignIn() {
   const t = useT();
   const acts = useActs();
-  const pick = (auth) => { acts.patch({ auth }); acts.go('cartype'); };
+  const ph = usePh();
   return (
     <Screen left={t('Sign in', 'Anmelden')} right={t('Optional', 'Optional')} back
       foot={
         <>
-          <Btn kind="outline" onPress={() => pick('apple')}><BtnText glyph={<AppleGlyph s={22} c={C.blue} style={{ marginRight: 9 }} />}>{t('Continue with Apple', 'Weiter mit Apple')}</BtnText></Btn>
-          <Btn kind="outline" onPress={() => pick('google')}>
+          <Btn kind="outline" disabled={ph.authBusy} onPress={() => acts.toast(t('Apple Sign-In will be enabled soon. Use Google or continue as Guest.', 'Apple-Anmeldung folgt bald. Nutze Google oder fahre als Gast fort.'))}><BtnText glyph={<AppleGlyph s={22} c={C.blue} style={{ marginRight: 9 }} />}>{t('Continue with Apple', 'Weiter mit Apple')}</BtnText></Btn>
+          <Btn kind="outline" disabled={ph.authBusy} onPress={() => acts.continueWithGoogle()}>
             <BtnText glyph={(
               <View style={{ width: s(24), height: s(24), borderRadius: s(12), borderWidth: bw(2), borderColor: C.blue, alignItems: 'center', justifyContent: 'center', marginRight: 9 }}>
                 <Text style={din(14, 0, C.blue, { textTransform: 'none' })}>G</Text>
               </View>
             )}>{t('Continue with Google', 'Weiter mit Google')}</BtnText>
           </Btn>
-          <Btn kind="outline" onPress={() => pick('guest')}>{t('Continue without an account', 'Ohne Konto fortfahren')}</Btn>
+          <Btn kind="outline" disabled={ph.authBusy} onPress={() => acts.continueAsGuest()}>{ph.authBusy ? t('Setting up...', 'Wird eingerichtet...') : t('Continue without an account', 'Ohne Konto fortfahren')}</Btn>
         </>
       }
     >
@@ -55,7 +56,7 @@ export function CarType() {
     <Screen left={t('Your car', 'Dein Auto')} right={t('Setup', 'Einrichtung')} back
       foot={
         <>
-          <Btn icon={<ArrowR />} onPress={() => { acts.patch({ car, carChosen: true }); if (fromSettings) acts.back(); else acts.go('perm'); }}>{t('Continue', 'Weiter')}</Btn>
+          <Btn icon={<ArrowR />} disabled={ph.authBusy} onPress={() => acts.saveCarType(car, fromSettings)}>{t('Continue', 'Weiter')}</Btn>
           <Micro>{t('You can change this later in settings.', 'Du kannst das später in den Einstellungen ändern.')}</Micro>
         </>
       }
@@ -86,43 +87,44 @@ export function CarType() {
   );
 }
 
-function SystemAsk({ title, body: text, allow, deny, onAllow, onDeny }) {
-  return (
-    <Modal transparent animationType="fade" visible onRequestClose={onDeny} statusBarTranslucent>
-      <View style={{ flex: 1, backgroundColor: 'rgba(18,22,28,.45)', alignItems: 'center', justifyContent: 'center', padding: s(28) }}>
-        <View style={{ width: '100%', maxWidth: 300, backgroundColor: 'rgba(246,247,249,.98)', borderRadius: 16, overflow: 'hidden', elevation: 12 }}>
-          <Text style={[body(17, C.ink, { fontFamily: F.bodySemi, lineHeight: rf(17) * 1.3 }), { textAlign: 'center', paddingTop: 18, paddingHorizontal: 18, paddingBottom: 4 }]}>{title}</Text>
-          <Text style={[body(13, C.grey, { lineHeight: rf(13) * 1.4 }), { textAlign: 'center', paddingHorizontal: 18, paddingBottom: 16 }]}>{text}</Text>
-          {[[deny, onDeny, false], [allow, onAllow, true]].map(([label, fn, strong]) => (
-            <Pressable key={label} onPress={fn} style={({ pressed }) => ({ minHeight: 46, alignItems: 'center', justifyContent: 'center', borderTopWidth: 1, borderTopColor: C.line, backgroundColor: pressed ? '#E8ECF2' : 'transparent' })}>
-              <Text style={body(17, C.blue, { fontFamily: strong ? F.bodySemi : F.body })}>{label}</Text>
-            </Pressable>
-          ))}
-        </View>
-      </View>
-    </Modal>
-  );
-}
-
 export function Permissions() {
   const t = useT();
   const acts = useActs();
   const ph = usePh();
-  const [ask, setAsk] = useState(false);
+  const [busy, setBusy] = useState(false);
   const fromSettings = ph.nav.includes('settings');
   const rows = [
     { ico: 'pin', t: t('Location', 'Standort'), tag: t('Required', 'Erforderlich'), opt: false, sub: t('So the map can show spaces near you, and Parkit can notice when you park or leave.', 'Damit die Karte Plätze in deiner Nähe zeigt und Parkit bemerken kann, wann du parkst oder losfährst.'), on: ph.perms.loc === 'on' },
-    { ico: 'bell', t: t('Notifications', 'Mitteilungen'), tag: t('Required', 'Erforderlich'), opt: false, sub: t('So we can ping you the moment a space frees, with the app closed.', 'Damit wir dich anpingen können, sobald ein Platz frei wird, auch bei geschlossener App.'), on: ph.perms.notif === 'on' },
+    { ico: 'bell', t: t('Notifications', 'Mitteilungen'), tag: t('Optional', 'Optional'), opt: true, sub: t('So we can ping you the moment a space frees, with the app closed.', 'Damit wir dich anpingen können, sobald ein Platz frei wird, auch bei geschlossener App.'), on: ph.perms.notif === 'on' },
     { ico: 'motion', t: t('Motion and fitness', 'Bewegung und Fitness'), tag: t('Optional', 'Optional'), opt: true, sub: t('So the phone can tell when you stop driving and start walking, and we ask if you parked.', 'Damit das Handy merkt, wann du aufhörst zu fahren und zu Fuß gehst, und wir dich fragen, ob du geparkt hast.'), on: ph.perms.motion === 'on' },
   ];
-  const allow = () => { acts.patch({ perms: { loc: 'on', notif: 'on', motion: 'on' } }); setAsk(false); if (fromSettings) acts.back(); else acts.reset('home'); };
-  const deny = () => { acts.patch({ perms: { loc: 'denied', notif: 'unset', motion: 'unset' } }); setAsk(false); acts.go('locdenied'); };
+  const allow = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const alreadyGranted = await hasLocationPermission();
+      if (alreadyGranted) {
+        acts.completePermissions({ loc: 'on', motion: 'on' }, fromSettings);
+        return;
+      }
+      const { locOk } = await requestDevicePermissions();
+      if (!locOk) {
+        acts.patch({ perms: { loc: 'denied', notif: 'unset', motion: 'unset' } });
+        acts.go('locdenied');
+        return;
+      }
+      acts.completePermissions({ loc: 'on', motion: 'on' }, fromSettings);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const deny = () => { acts.patch({ perms: { loc: 'denied', notif: 'unset', motion: 'unset' } }); acts.go('locdenied'); };
   return (
     <Screen left={t('What we need', 'Was wir brauchen')} right={t('2 required', '2 nötig')} back
       foot={
         <>
-          <Btn icon={<ArrowR />} onPress={() => setAsk(true)}>{t('Continue', 'Weiter')}</Btn>
-          <Btn kind="outline" onPress={deny}>{t('Not now', 'Jetzt nicht')}</Btn>
+          <Btn icon={<ArrowR />} disabled={busy} onPress={allow}>{t('Continue', 'Weiter')}</Btn>
+          <Btn kind="outline" disabled={busy} onPress={deny}>{t('Not now', 'Jetzt nicht')}</Btn>
           <Micro>{t('Without location the map cannot show spaces near you.', 'Ohne Standort kann die Karte keine Plätze in deiner Nähe zeigen.')}</Micro>
         </>
       }
@@ -147,10 +149,6 @@ export function Permissions() {
         <B color={C.ink}>{t('You choose what Parkit may use.', 'Du entscheidest, was Parkit nutzen darf.')}</B>{' '}
         {t('Each one can be switched off in your phone\'s settings at any time, and every question Parkit asks is one tap.', 'Jede Berechtigung kannst du jederzeit in den Einstellungen deines Handys ausschalten, und jede Frage von Parkit ist ein Tipp.')}
       </Notice>
-      {ask ? <SystemAsk
-        title={t('Allow Parkit to use your location?', '„Parkit“ erlauben, deinen Standort zu verwenden?')}
-        body={t('Parkit shows spaces near you and notices when you park or leave.', 'Parkit zeigt Plätze in deiner Nähe und bemerkt, wann du parkst oder losfährst.')}
-        allow={t('Allow', 'Erlauben')} deny={t('Don\'t allow', 'Nicht erlauben')} onAllow={allow} onDeny={deny} /> : null}
     </Screen>
   );
 }
@@ -162,7 +160,11 @@ export function LocationDenied() {
     <Screen left={t('Location is off', 'Standort ist aus')} right={t('Needed', 'Nötig')} back
       foot={
         <>
-          <Btn onPress={() => { acts.patch({ perms: { loc: 'on', notif: 'on', motion: 'on' } }); acts.reset('home'); }}>{t('Turn location on', 'Standort einschalten')}</Btn>
+          <Btn onPress={async () => {
+            const { locOk } = await requestDevicePermissions();
+            if (locOk) acts.completePermissions({ loc: 'on', motion: 'on' }, false);
+            else acts.toast(t('Please allow Location in device settings.', 'Bitte erlaube den Standort in den Geräteeinstellungen.'));
+          }}>{t('Turn location on', 'Standort einschalten')}</Btn>
           <Btn kind="outline" onPress={() => acts.go('search')}>{t('Search an address instead', 'Stattdessen Adresse suchen')}</Btn>
           <Micro>{t('You can change this in your phone\'s settings at any time.', 'Du kannst das jederzeit in den Einstellungen deines Handys ändern.')}</Micro>
         </>

@@ -1,19 +1,42 @@
-import React, { useState } from 'react';
-import { Text, View, useWindowDimensions } from 'react-native';
+import React, { useEffect, useState } from 'react';
+import { Text, View } from 'react-native';
 import {
-  ArrowR, B, Btn, ConfirmRow, CountRow, CountSign, CountUp, ExitPlaque, Human, Lede, MegaP, MiniP, Micro, Notice, PSign, Plaque, Screen, SignBox, Stat, StatRow, Strip, TextLink,
+  ArrowR, B, Btn, ConfirmRow, ExitPlaque, Human, Lede, MegaP, MiniP, Micro, Notice, PSign, Plaque, Screen, Stat, StatRow, Strip, TextLink,
 } from '../ui/components';
 import { KerbMap } from '../map/KerbMap';
 import { LockCard, LockFrame } from '../ui/Lock';
 import { useLang, useT } from '../lib/i18n';
-import { leavingSpace, occupiedNear, streetName, tripInfo, useActs, useNow, usePh, usePhoneId, useStore } from '../world/store';
-import { WALK_SPEED, showDist, spacePos } from '../world/data';
+import { leavingSpace, occupiedNear, tripInfo, useActs, useNow, usePh, usePhoneId, useStore } from '../world/store';
+import { WALK_SPEED, showDist, spacePos, spaceTitle } from '../world/data';
+import { DEFAULT_REGION } from '../config/env';
+import { useAreaName } from '../services/reverseGeocode';
+import { haversineMeters, isNearEhrenfeld, posToLatLon, projectPointOntoRoute } from '../lib/geoCoords';
 import { MIN, dateLabel, dayIndex, dur, hm } from '../lib/clock';
 import { netPt, pointAlong, route as findRoute, snap, streetById } from '../world/geo';
-import { addr, ordinal, searchingLine, wordDe, wordEn } from '../lib/text';
+import { addr, ordinal, searchingLine } from '../lib/text';
 import { C } from '../theme/colors';
 import { bw, ms, rf, s, vs } from '../theme/responsive';
 import { din, dinC } from '../theme/typography';
+
+function parkedDisplayAddress(pk, t, areaName) {
+  const st = streetById(pk.street);
+  if (pk.streetName) {
+    return {
+      title: `${pk.streetName}${pk.houseNumber ? ` ${pk.houseNumber}` : ''}`,
+      sub: areaName || pk.quarter || DEFAULT_REGION.name,
+    };
+  }
+  if (!pk.isBackendCar && isNearEhrenfeld(pk.pos)) {
+    return {
+      title: pk.displayTitle ?? addr(st.short, pk.no),
+      sub: pk.quarter ?? st.quarter,
+    };
+  }
+  return {
+    title: t('Pinned location', 'Markierter Standort'),
+    sub: areaName || pk.quarter || `${DEFAULT_REGION.name}, ${DEFAULT_REGION.state}`,
+  };
+}
 
 /** A screen that needs a saved car, opened without one. */
 function NoCar({ back }) {
@@ -32,8 +55,8 @@ function NoCar({ back }) {
 
 const searchingStrip = (t, n) =>
   n === 0 ? t('Nobody is searching nearby right now', 'Gerade sucht niemand in der Nähe')
-  : n === 1 ? t('One driver is searching nearby', 'Ein Fahrer sucht in der Nähe')
-  : t(`${n} drivers are searching nearby`, `${n} Fahrer suchen in der Nähe`);
+    : n === 1 ? t('One driver is searching nearby', 'Ein Fahrer sucht in der Nähe')
+      : t(`${n} drivers are searching nearby`, `${n} Fahrer suchen in der Nähe`);
 
 /** Mini P + street + quarter, as in the web design's loc-plaque. */
 const LocPlaque = ({ street, sub }) => (
@@ -55,8 +78,10 @@ export function MarkParked() {
   const ph = usePh();
   const sp = useStore((st) => st.world.spaces.find((x) => x.id === ph.route?.spaceId));
   const st = streetById(sp ? sp.street : ph.pos.street);
+  const title = sp ? spaceTitle(sp) : addr(st.short, null);
+  const sub = sp?.quarter ?? st.quarter;
   return (
-    <Screen left={t('Confirm', 'Bestätigen')} right={st.short}
+    <Screen left={t('Confirm', 'Bestätigen')} right={sp?.isBackend ? spaceTitle(sp) : st.short}
       foot={
         <>
           <Btn kind="outline" onPress={() => acts.notYet()}>{t('Not yet, still driving', 'Noch nicht, ich fahre noch')}</Btn>
@@ -65,8 +90,8 @@ export function MarkParked() {
       }
     >
       <Strip ghost>{t('You stopped at the kerb', 'Du hast am Straßenrand angehalten')}</Strip>
-      <Plaque><LocPlaque street={addr(st.short, sp?.no ?? null)} sub={st.quarter} /></Plaque>
-      <MegaP fit caption={t('I parked here', 'Hier geparkt')} onPress={() => acts.parkHere()} />
+      <Plaque><LocPlaque street={title} sub={sub} /></Plaque>
+      <MegaP fit disabled={Boolean(ph.parkBusy)} caption={ph.parkBusy ? t('Saving...', 'Wird gespeichert...') : t('I parked here', 'Hier geparkt')} onPress={() => acts.parkHere()} />
     </Screen>
   );
 }
@@ -80,37 +105,90 @@ function CarCard() {
   const now = useNow();
   const world = useStore((st) => st.world);
   const pk = ph.parked;
+  const pkHookLL = pk ? posToLatLon(pk.pos) : null;
+  const areaName = useAreaName(pkHookLL?.latitude, pkHookLL?.longitude);
+
+  useEffect(() => {
+    if (pk?.isBackendCar) {
+      acts.fetchParkedCar();
+    }
+  }, [acts, pk?.isBackendCar]);
+
   if (!pk) return <NoCar />;
-  const away = findRoute(ph.pos, pk.pos).len;
-  const near = away < 50;
-  const mins = Math.max(1, Math.round(away / WALK_SPEED / 60));
+  const isLive = Boolean(ph.gps || pk.isBackendCar || pk.pos?.latitude || !isNearEhrenfeld(pk.pos));
+  const pkLL = posToLatLon(pk.pos);
+  const liveDist = ph.gps
+    ? Math.round(haversineMeters(ph.gps.latitude, ph.gps.longitude, pkLL.latitude, pkLL.longitude))
+    : typeof pk.distanceMeters === 'number'
+      ? Math.round(pk.distanceMeters)
+      : null;
+  const hasGpsDistance = isLive ? liveDist !== null : true;
+  const away = isLive ? (liveDist ?? 0) : findRoute(ph.pos, pk.pos).len;
+  const canLeave = hasGpsDistance && away <= 50;
+  const mins = ph.gps
+    ? Math.max(1, Math.round(away / WALK_SPEED / 60))
+    : typeof pk.walkMinutes === 'number'
+      ? pk.walkMinutes
+      : Math.max(1, Math.round(away / WALK_SPEED / 60));
   const ago = now - pk.at;
-  const st = streetById(pk.street);
+  const { title, sub } = parkedDisplayAddress(pk, t, areaName);
   const drivers = world.searchers.length;
+  const curPos = ph.gps ?? ph.pos;
+
   return (
     <Screen left={t('Your car', 'Dein Auto')} right={`${t('Since', 'Seit')} ${hm(pk.at)}`} flush
       foot={
-        <>
-          <Btn icon={<ArrowR />} onPress={() => (near ? acts.go('confirm') : acts.startWalk())}>{t('I am leaving', 'Ich fahre los')}</Btn>
-          <Btn kind="outline" onPress={() => acts.backTo('home')}>{t('Find a space', 'Parkplatz finden')}</Btn>
-          <Micro>{t('Tap as you get in, not after you drive off.', 'Tippe beim Einsteigen, nicht erst nach der Abfahrt.')}</Micro>
-        </>
+        !hasGpsDistance ? (
+          <>
+            <Btn icon={<ArrowR />} onPress={async () => { await acts.refreshLocation(); acts.fetchParkedCar(); }}>
+              {t('Enable GPS for distance', 'GPS für Entfernung aktivieren')}
+            </Btn>
+            <Btn kind="outline" disabled onPress={() => {}}>{t('Leave spot', 'Platz freigeben')}</Btn>
+            <TextLink onPress={() => acts.backTo('home')}>{t('Find a space', 'Parkplatz finden')}</TextLink>
+          </>
+        ) : !canLeave ? (
+          <>
+            <Btn icon={<ArrowR />} onPress={() => acts.startWalk()}>{t('Walk to Car', 'Zum Auto gehen')}</Btn>
+            <Btn kind="outline" disabled onPress={() => {}}>{t('Leave spot', 'Platz freigeben')}</Btn>
+            <TextLink onPress={() => acts.backTo('home')}>{t('Find a space', 'Parkplatz finden')}</TextLink>
+          </>
+        ) : (
+          <>
+            <Btn icon={<ArrowR />} onPress={() => acts.go('confirm')}>{t('Leave spot', 'Platz freigeben')}</Btn>
+            <Btn kind="outline" onPress={() => acts.backTo('home')}>{t('Find a space', 'Parkplatz finden')}</Btn>
+            <Micro>{t('Tap as you get in, not after you drive off.', 'Tippe beim Einsteigen, nicht erst nach der Abfahrt.')}</Micro>
+          </>
+        )
       }
     >
-      <KerbMap fill flush now={now} car={ph.car} you={near ? null : ph.pos} carAt={{ pos: pk.pos, label: t('CAR', 'AUTO') }} allSpaces={world.spaces}
-        fit={near ? undefined : [netPt(ph.pos), netPt(pk.pos)]} focus={near ? netPt(pk.pos) : undefined} zoom={2} label={t('Map with your car', 'Karte mit deinem Auto')} />
+      <KerbMap fill flush now={now} car={ph.car} you={hasGpsDistance && !canLeave ? curPos : null} carAt={{ pos: pk.pos, label: t('CAR', 'AUTO') }} allSpaces={world.spaces}
+        fit={hasGpsDistance && !canLeave ? [curPos, pk.pos] : undefined} focus={!hasGpsDistance || canLeave ? pk.pos : undefined} zoom={2} label={t('Map with your car', 'Karte mit deinem Auto')} />
       <CarInfo>
         <Plaque>
-          <LocPlaque street={addr(st.short, pk.no)} sub={st.quarter} />
+          <LocPlaque street={title} sub={sub} />
           <View style={{ flexDirection: 'row', alignItems: 'baseline', justifyContent: 'space-between', gap: 12, borderTopWidth: bw(2), borderTopColor: C.line, marginTop: 12, paddingTop: 10 }}>
             <Text style={din(10.5, 1.8, C.greyLt)}>{t('Parked', 'Geparkt')}</Text>
             <Text style={dinC(26, 0.5, C.ink, { lineHeight: rf(26) })}>{ago < MIN ? t('Just now', 'Gerade eben') : dur(ago, lang === 'de')}</Text>
           </View>
         </Plaque>
-        <StatRow>
-          <Stat lbl={t('Walk back', 'Weg zurück')} num={near ? '<1' : String(mins)} sub={near || mins === 1 ? t('minute', 'Minute') : t('minutes', 'Minuten')} />
-          <Stat lbl={t('Circling near you', 'Suchen in deiner Nähe')} num={String(drivers)} sub={drivers === 1 ? t('driver', 'Fahrer') : t('drivers', 'Fahrer')} />
-        </StatRow>
+        {!hasGpsDistance ? (
+          <Notice icon="info">
+            {t('Location unavailable. Enable GPS to check your distance and get a walking route to your car.', 'Standort nicht verfügbar. Aktiviere GPS für Entfernung und Fußweg zum Auto.')}
+          </Notice>
+        ) : !canLeave ? (
+          <Notice icon="info" tone={C.amber}>
+            {t(
+              `You are currently too far from your car (${Math.round(away)} m away). You can't leave this spot from here—get a route to your car first.`,
+              `Du bist noch zu weit von deinem Auto entfernt (${Math.round(away)} m). Geh zuerst näher heran oder hol dir die Route.`
+            )}
+          </Notice>
+        ) : null}
+        {hasGpsDistance ? (
+          <StatRow>
+            <Stat lbl={t('Walk back', 'Weg zurück')} num={canLeave ? '<1' : String(mins)} sub={`${Math.round(away)} M · ${canLeave || mins === 1 ? t('min', 'Min') : t('mins', 'Min')}`} />
+            <Stat lbl={t('Circling near you', 'Suchen in deiner Nähe')} num={String(drivers)} sub={drivers === 1 ? t('driver', 'Fahrer') : t('drivers', 'Fahrer')} />
+          </StatRow>
+        ) : null}
       </CarInfo>
     </Screen>
   );
@@ -128,35 +206,79 @@ export function Walk() {
   const world = useStore((st) => st.world);
   const trip = ph.walk;
   const pk = ph.parked;
+  const pkHookLL = pk ? posToLatLon(pk.pos) : null;
+  const areaName = useAreaName(pkHookLL?.latitude, pkHookLL?.longitude);
   if (!trip || !pk) return <NoCar />;
-  const info = tripInfo(trip, now, WALK_SPEED);
-  const here = info.arrived ? trip.to : snap(pointAlong(info.route, info.travelled).pt);
-  const rest = findRoute(here, trip.to);
-  const mins = Math.max(1, Math.round(rest.len / WALK_SPEED / 60));
-  const st = streetById(pk.street);
+  const isLive = Boolean(trip.isLiveRoute);
+  const pkLL = posToLatLon(pk.pos);
+  const here = isLive
+    ? (ph.gps ?? trip.from)
+    : (() => {
+        const info = tripInfo(trip, now, WALK_SPEED);
+        return info.arrived ? trip.to : snap(pointAlong(info.route, info.travelled).pt);
+      })();
+  const hereLL = posToLatLon(here);
+  const straightDist = isLive
+    ? haversineMeters(hereLL.latitude, hereLL.longitude, pkLL.latitude, pkLL.longitude)
+    : 0;
+  const proj = isLive && Array.isArray(trip.lngLats) && trip.lngLats.length >= 2
+    ? projectPointOntoRoute(hereLL, trip.lngLats)
+    : null;
+  const demoRest = isLive ? null : findRoute(here, trip.to);
+  const remMeters = isLive
+    ? (proj ? Math.max(proj.remainingMeters, straightDist) : (trip.apiDistance ?? straightDist))
+    : demoRest.len;
+  const totalMeters = isLive ? Math.max(trip.apiDistance ?? remMeters, 1) : Math.max(demoRest.len, 1);
+  const mins = isLive && trip.apiDuration && totalMeters > 0
+    ? Math.max(1, Math.round((trip.apiDuration * (remMeters / totalMeters)) / 60))
+    : Math.max(1, Math.round(remMeters / WALK_SPEED / 60));
+  const arrived = isLive ? Boolean(ph.gps && straightDist <= 50) : remMeters <= 50;
+  const canLeave = isLive ? arrived : true;
+  const { title, sub } = parkedDisplayAddress(pk, t, areaName);
   const drivers = world.searchers.length;
+  const mapRoute = isLive
+    ? { lngLats: trip.lngLats, isFallback: Boolean(trip.isFallback) }
+    : demoRest;
+  const mapFit = isLive
+    ? [hereLL, pkLL]
+    : [netPt(here), netPt(trip.to)];
+
   return (
-    <Screen left={t('Walk back', 'Zurück zum Auto')} right={info.arrived ? t('At your car', 'Am Auto') : `${mins} min`} flush
+    <Screen left={t('Walk back', 'Zurück zum Auto')} right={trip.loadingWalk ? t('Loading...', 'Lädt...') : arrived ? t('At your car', 'Am Auto') : `${mins} min`} flush
       foot={
         <>
-          <Btn icon={<ArrowR />} onPress={() => acts.go('confirm')}>{t('I am leaving', 'Ich fahre los')}</Btn>
+          {trip.walkError ? (
+            <Btn kind="outline" onPress={() => acts.startWalk()}>{t('Retry route', 'Route erneut laden')}</Btn>
+          ) : null}
+          <Btn icon={<ArrowR />} disabled={!canLeave} onPress={() => acts.go('confirm')}>
+            {canLeave
+              ? t('Leave spot', 'Platz freigeben')
+              : t(`Walk closer (${Math.round(straightDist)} m left)`, `Noch ${Math.round(straightDist)} m bis 50 m`)}
+          </Btn>
           <Btn kind="outline" onPress={() => acts.stopWalk()}>{t('Stop directions', 'Wegführung beenden')}</Btn>
           <Micro>{t('Shown because you asked to walk back, and not before.', 'Nur sichtbar, weil du den Weg zurück wolltest, vorher nicht.')}</Micro>
         </>
       }
     >
-      <KerbMap fill flush now={now} car={ph.car} you={here} route={rest} carAt={{ pos: trip.to, label: t('CAR', 'AUTO') }} allSpaces={world.spaces}
-        fit={[netPt(here), netPt(trip.to)]} label={t('Walking route to your car', 'Fußweg zu deinem Auto')} />
+      <KerbMap fill flush now={now} car={ph.car} you={here} route={mapRoute} carAt={{ pos: trip.to, label: t('CAR', 'AUTO') }} allSpaces={world.spaces}
+        fit={mapFit} label={t('Walking route to your car', 'Fußweg zu deinem Auto')} />
       <CarInfo>
         <Plaque>
-          <LocPlaque street={addr(st.short, pk.no)} sub={`${st.quarter} · ${t('your car', 'dein Auto')}`} />
+          <LocPlaque street={title} sub={`${sub} · ${t('your car', 'dein Auto')}`} />
           <View style={{ flexDirection: 'row', alignItems: 'baseline', justifyContent: 'space-between', gap: 12, borderTopWidth: bw(2), borderTopColor: C.line, marginTop: 12, paddingTop: 10 }}>
             <Text style={din(10.5, 1.8, C.greyLt)}>{t('Parked', 'Geparkt')}</Text>
             <Text style={dinC(26, 0.5, C.ink, { lineHeight: rf(26) })}>{dur(now - pk.at, lang === 'de')}</Text>
           </View>
         </Plaque>
+        {trip.walkError ? (
+          <Notice icon="info" tone={C.amber}>{trip.walkError}</Notice>
+        ) : trip.isFallback ? (
+          <Notice icon="info">
+            {t('Walking route unavailable, showing straight line.', 'Fußweg nicht verfügbar, zeige Luftlinie.')}
+          </Notice>
+        ) : null}
         <StatRow>
-          <Stat lbl={t('On foot', 'Zu Fuß')} num={String(mins)} sub={mins === 1 ? t('minute', 'Minute') : t('minutes', 'Minuten')} />
+          <Stat lbl={t('On foot', 'Zu Fuß')} num={String(mins)} sub={`${Math.round(remMeters)} M · ${mins === 1 ? t('min', 'Min') : t('mins', 'Min')}`} />
           <Stat lbl={t('Circling near you', 'Suchen in deiner Nähe')} num={String(drivers)} sub={drivers === 1 ? t('driver', 'Fahrer') : t('drivers', 'Fahrer')} />
         </StatRow>
       </CarInfo>
@@ -173,17 +295,21 @@ export function LeaveUnknown() {
   const world = useStore((st) => st.world);
   const [i, setI] = useState(0);
   const cands = occupiedNear(ph, world.spaces).slice(0, 3);
-  if (!cands.length) return <NoCar back />;
-  const sp = cands[i % cands.length];
-  const st = streetById(sp.street);
+  const sp = cands.length ? cands[i % cands.length] : null;
+  const curPos = ph.gps ?? ph.pos;
+  const isLive = Boolean(ph.gps || !isNearEhrenfeld(curPos));
+  const st = streetById(sp ? sp.street : ph.pos.street);
+  const markerPos = sp ? spacePos(sp) : curPos;
+  const placeTitle = sp ? spaceTitle(sp) : (isLive ? DEFAULT_REGION.name : addr(st.short, null));
+  const placeSub = sp?.quarter ?? (isLive ? t('where you are now', 'dein Standort') : `${st.quarter} · ${t('where you are now', 'dein Standort')}`);
   return (
     <Screen left={t('Leaving from', 'Abfahrt von')} right={t('No car saved', 'Kein Auto')} flush back
-      foot={<Btn icon={<ArrowR />} onPress={() => acts.pickLeaving(sp.id)}>{t('This is the space', 'Das ist der Platz')}</Btn>}
+      foot={<Btn icon={<ArrowR />} onPress={() => acts.pickLeaving(sp ? sp.id : null)}>{t('This is the space', 'Das ist der Platz')}</Btn>}
     >
-      <KerbMap fill flush now={now} car={ph.car} you={ph.pos} carAt={{ pos: spacePos(sp), label: t('HERE', 'HIER') }} allSpaces={world.spaces}
-        focus={netPt(spacePos(sp))} zoom={2} label={t('The kerb you are leaving', 'Der Platz, den du verlässt')} />
+      <KerbMap fill flush now={now} car={ph.car} you={curPos} carAt={{ pos: markerPos, label: t('HERE', 'HIER') }} allSpaces={world.spaces}
+        focus={markerPos} zoom={2} label={t('The kerb you are leaving', 'Der Platz, den du verlässt')} />
       <CarInfo>
-        <Plaque><LocPlaque street={addr(st.short, sp.no)} sub={`${st.quarter} · ${t('where you are now', 'dein Standort')}`} /></Plaque>
+        <Plaque><LocPlaque street={placeTitle} sub={placeSub} /></Plaque>
         {cands.length > 1 ? <TextLink onPress={() => setI(i + 1)}>{t('Not quite right? Move the marker', 'Nicht ganz richtig? Marker verschieben')}</TextLink> : null}
         <Notice icon="info">
           <B color={C.ink}>{t('You never told us you parked here, and that is fine.', 'Du hast uns nie gesagt, dass du hier geparkt hast, und das ist in Ordnung.')}</B>{' '}
@@ -206,10 +332,12 @@ export function LeavePrompt() {
   const st = streetById(pk ? pk.street : ph.pos.street);
   const days = pk ? dayIndex(now) - dayIndex(pk.at) : 0;
   const since = pk ? (days <= 0 ? t(hm(pk.at), `${hm(pk.at)} Uhr`) : days === 1 ? t(`${hm(pk.at)} yesterday`, `gestern ${hm(pk.at)} Uhr`) : t(`${hm(pk.at)} on ${dateLabel(pk.at, false)}`, `${hm(pk.at)} Uhr am ${dateLabel(pk.at, true)}`)) : '';
+  const whereShort = pk?.isBackendCar ? parkedDisplayAddress(pk, t).title : addr(st.short, pk?.no ?? null);
+  const whereLong = pk?.isBackendCar ? parkedDisplayAddress(pk, t).title : addr(st.long, pk?.no ?? null);
   return (
     <LockFrame time={hm(now)} date={dateLabel(now, lang === 'de')} micro={t('Silent, and it stays until you drive off.', 'Lautlos, und sie bleibt, bis du losfährst.')}>
       <LockCard right={t('ongoing', 'laufend')}
-        title={t(`Your car is on ${addr(st.short, pk?.no ?? null)}`, `Dein Auto steht in der ${addr(st.long, pk?.no ?? null)}`)}
+        title={t(`Your car is on ${whereShort}`, `Dein Auto steht in der ${whereLong}`)}
         text={`${t(`Parked since ${since}.`, `Geparkt seit ${since}.`)} ${searchingLine(t, world.searchers.length)}`}
         goLabel={t('I am leaving', 'Ich fahre los')} noLabel={t('Not yet', 'Noch nicht')}
         onGo={() => acts.go('confirm')} onNo={() => acts.back()} />
@@ -225,17 +353,26 @@ export function Confirm() {
   const world = useStore((st) => st.world);
   const sp = leavingSpace(ph, world.spaces);
   const st = streetById(sp ? sp.street : ph.pos.street);
+  const rightLbl = ph.parked
+    ? parkedDisplayAddress(ph.parked, t).title
+    : (sp?.isBackend ? spaceTitle(sp) : addr(st.short, sp?.no ?? null));
   return (
-    <Screen left={t('I am leaving', 'Ich fahre los')} right={addr(st.short, sp?.no ?? null)}
+    <Screen left={t('I am leaving', 'Ich fahre los')} right={rightLbl}
       foot={
         <>
-          <Btn kind="outline" onPress={() => acts.back()}>{t('Not yet, still here', 'Noch nicht, ich bin noch da')}</Btn>
+          {ph.carTooFarError ? (
+            <Btn icon={<ArrowR />} onPress={() => acts.startWalk()}>{t('Route to Car', 'Route zum Auto')}</Btn>
+          ) : null}
+          <Btn kind="outline" disabled={Boolean(ph.leaveBusy)} onPress={() => acts.back()}>{t('Not yet, still here', 'Noch nicht, ich bin noch da')}</Btn>
           <Micro>{t('Tap as you get in, not after you drive off.', 'Tippe beim Einsteigen, nicht erst nach der Abfahrt.')}</Micro>
         </>
       }
     >
       <Strip ghost>{searchingStrip(t, world.searchers.length)}</Strip>
-      <MegaP green fit caption={t('Free this space', 'Platz freigeben')} onPress={() => acts.confirmLeaving()} />
+      {ph.carTooFarError ? (
+        <Notice icon="info" tone={C.amber}>{ph.carTooFarError}</Notice>
+      ) : null}
+      <MegaP green fit disabled={Boolean(ph.leaveBusy)} caption={ph.leaveBusy ? t('Freeing...', 'Wird freigegeben...') : t('Free this space', 'Platz freigeben')} onPress={() => acts.confirmLeaving()} />
     </Screen>
   );
 }
@@ -251,14 +388,26 @@ export function ReleasedScreen() {
   const other = useStore((st) => st.phones[otherId]);
   const r = ph.released;
   if (!r) return <NoCar />;
+  if (r.acceptedAt) {
+    return (
+      <Screen left={t('Released', 'Freigegeben')} right={hm(r.at)}
+        foot={<Btn kind="outline" onPress={() => acts.go('given')}>{t('View history', 'Verlauf ansehen')}</Btn>}>
+        <ExitPlaque top={t('Space released', 'Platz freigegeben')} street={r.streetName || t('Pinned location', 'Markierter Standort')} />
+        <ConfirmRow>{t('Thanks for passing it on. It may take a moment to appear in your history.', 'Danke fürs Weitergeben. Der Eintrag erscheint in Kürze in deinem Verlauf.')}</ConfirmRow>
+      </Screen>
+    );
+  }
   const st = streetById(r.street);
+  const isLiveRelease = r.street === 'live';
+  const relStreet = isLiveRelease ? t('Pinned location', 'Markierter Standort') : addr(st.short, r.no);
+  const relQuarter = isLiveRelease ? DEFAULT_REGION.name : st.quarter;
   const chaser = other.route && other.route.spaceId === r.spaceId && !other.route.arrivedAt ? other.route : null;
   const arrives = chaser ? now + tripInfo(chaser, now).etaMs : 0;
   const told = r.told;
   const passed = ph.stats.passed;
   return (
     <Screen left={t('Released', 'Freigegeben')} right={hm(r.at)} foot={<Btn kind="outline" onPress={() => acts.go('given')}>{t('Done', 'Fertig')}</Btn>}>
-      <ExitPlaque top={t('Space released', 'Platz freigegeben')} street={addr(st.short, r.no)} sub={t(`Now the freshest space in ${st.quarter}`, `Jetzt der frischeste Platz in ${st.quarter}`)} />
+      <ExitPlaque top={t('Space released', 'Platz freigegeben')} street={relStreet} sub={t(`Now the freshest space in ${relQuarter}`, `Jetzt der frischeste Platz in ${relQuarter}`)} />
       <ConfirmRow>
         {told > 0 ? (
           <>
@@ -285,56 +434,4 @@ export function ReleasedScreen() {
   );
 }
 
-// ------------------------------------------------------------------ 18 what you have given
-export function Given() {
-  const t = useT();
-  const acts = useActs();
-  const ph = usePh();
-  const { width } = useWindowDimensions();
-  const { passed, helped } = ph.stats;
-  const missed = Math.max(0, passed - helped);
-  const tiles = Math.min(passed, 30);
-  const rows = Object.entries(ph.gave).filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1]).slice(0, 4);
-  const missedWord = missed === 1 ? t('One reached nobody.', 'Einer hat niemanden erreicht.') : t(`${wordEn(missed)} reached nobody.`, `${wordDe(missed)} haben niemanden erreicht.`);
-  const gap = s(10);
-  const inner = width - s(18) * 2 - bw(3) * 2 - s(16) * 2;
-  const cell = Math.floor((inner - gap * 5) / 6);
-  return (
-    <Screen left={t('Your streets', 'Deine Straßen')} right={t('Since March', 'Seit März')} back
-      foot={<Btn kind="outline" onPress={() => acts.reset('home')}>{t('Back to the map', 'Zurück zur Karte')}</Btn>}
-    >
-      <CountRow>
-        <CountSign tone="blue" num={<CountUp to={passed} style={dinC(64, 0, '#fff', { lineHeight: rf(64) })} />} label={t('Passed on', 'Weitergegeben')} />
-        <CountSign tone="green" num={<CountUp to={helped} style={dinC(64, 0, '#fff', { lineHeight: rf(64) })} />} label={t('Drivers helped', 'Fahrern geholfen')} />
-      </CountRow>
-      <Plaque quiet style={{ paddingHorizontal: s(16), paddingVertical: vs(14) }}>
-        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap }}>
-          {Array.from({ length: tiles }, (_, i) => (
-            <View key={i} style={{ width: cell, height: cell, opacity: i < helped ? 1 : 0.42 }}>
-              <SignBox fill={C.blue} inset={2} ring={2} radius={8} style={{ width: cell, height: cell, alignItems: 'center', justifyContent: 'center' }}>
-                <Text style={din(20, 0, '#fff', { textTransform: 'none', lineHeight: rf(20) * 1.05 })}>P</Text>
-              </SignBox>
-              {i < helped ? <View style={{ position: 'absolute', top: -5, right: -5, width: 13, height: 13, borderRadius: 7, backgroundColor: C.green, borderWidth: 2, borderColor: '#fff' }} /> : null}
-            </View>
-          ))}
-        </View>
-        <Text style={[din(11, 1.8, C.grey, { lineHeight: rf(11) * 1.4 }), { textAlign: 'center', marginTop: 12 }]}>{t(`${helped} taken by someone · ${missed} reached nobody`, `${helped} von anderen genommen · ${missed} ohne Abnehmer`)}</Text>
-      </Plaque>
-      {missed > 0 ? (
-        <Notice icon="info"><B color={C.ink}>{missedWord}</B> {t('Nobody was nearby at that minute. It happens, and it is not wasted.', 'Zu der Minute war niemand in der Nähe. Das passiert und ist nicht umsonst.')}</Notice>
-      ) : null}
-      {rows.length > 0 ? (
-        <Plaque quiet style={{ paddingVertical: vs(12), paddingHorizontal: s(15) }}>
-          <Text style={[din(10, 2, C.greyLt), { marginBottom: 6 }]}>{t('Where you gave them', 'Wo du sie weitergegeben hast')}</Text>
-          {rows.map(([street, n], i) => (
-            <View key={street} style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'baseline', paddingVertical: 6, borderBottomWidth: i === rows.length - 1 ? 0 : 1, borderBottomColor: C.line }}>
-              <Text style={din(13, 1, C.ink)}>{streetName(street)}</Text>
-              <Text style={dinC(20, 0, C.blue)}>{n}</Text>
-            </View>
-          ))}
-        </Plaque>
-      ) : null}
-      <Human>{t('Ehrenfeld works a little better\nbecause of you.', 'Ehrenfeld funktioniert dank dir\nein bisschen besser.')}</Human>
-    </Screen>
-  );
-}
+export { Given } from './history';

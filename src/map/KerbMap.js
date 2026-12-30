@@ -1,331 +1,922 @@
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Animated, Easing, PanResponder, Pressable, Text, View } from 'react-native';
-import Svg, { Circle, G, Line, Path, Polyline, Rect, Text as SvgText } from 'react-native-svg';
-import { LABELS, netPt, streetById } from '../world/geo';
-import GROUND from '../world/ground.json';
-import { YOU0, ageMin, fits, spaceKerb } from '../world/data';
+import { Animated, Easing, Pressable, Text, View } from 'react-native';
+import { Camera, GeoJSONSource, Images, Layer, Map, Marker } from '@maplibre/maplibre-react-native';
+import { DEFAULT_REGION } from '../config/env';
+import { ageMin, fits } from '../world/data';
 import { tier } from '../lib/clock';
 import { useT } from '../lib/i18n';
+import {
+  getLocalStreetsGeoJSON,
+  haversineMeters,
+  posToLngLat,
+  prepareRouteSampler,
+  radiusCircleGeoJSON,
+  sampleRouteArrowsGeoJSON,
+  spaceKerbGeoJSONFeature,
+  spaceLngLat,
+  spreadOverlappingPlaces,
+  xyToLngLat,
+} from '../lib/geoCoords';
 import { Ico } from '../ui/Icon';
 import { C } from '../theme/colors';
 import { bw, ms, s, vs } from '../theme/responsive';
-import { din, F } from '../theme/typography';
+import { din } from '../theme/typography';
 
-export const ZOOMS = [0.75, 1.3, 2.8];
-const HALF = { main: 8, minor: 5.5 }; // half the drawn street width, metres: the kerb a space sits on
-const clampK = (k) => Math.max(0.7, Math.min(3.4, k));
-// the demo lives in this box (metres); the map never wanders far from it
-const PAN = { x0: -110, x1: 700, y0: -335, y1: 508 };
+// MapLibre zoom levels mapped from the original ZOOMS = [0.75, 1.3, 2.8]
+export const ZOOMS = [15.2, 16.4, 17.6];
 
-/** The real neighbourhood, drawn once in metres and moved as one layer (OpenStreetMap, Signalblau colours). */
-const Ground = memo(function Ground({ buildings }) {
-  return (
-    <>
-      <Path d={GROUND.green} fill="#DCE6DC" />
-      {buildings ? <Path d={GROUND.building} fill="#D5DCE6" stroke="#C8D1DD" strokeWidth={0.5} strokeLinejoin="round" /> : null}
-      <Path d={GROUND.path} fill="none" stroke="#fff" strokeWidth={1.2} opacity={0.6} strokeLinecap="round" />
-      <Path d={GROUND.service} fill="none" stroke="#fff" strokeWidth={2.6} opacity={0.85} strokeLinecap="round" strokeLinejoin="round" />
-      <Path d={GROUND.rail} fill="none" stroke="#B9C3D1" strokeWidth={2.6} />
-      <Path d={GROUND.minor} fill="none" stroke={C.casing} strokeWidth={HALF.minor * 2 + 3} strokeLinecap="round" strokeLinejoin="round" />
-      <Path d={GROUND.main} fill="none" stroke={C.casing} strokeWidth={HALF.main * 2 + 3} strokeLinecap="round" strokeLinejoin="round" />
-      <Path d={GROUND.minor} fill="none" stroke="#fff" strokeWidth={HALF.minor * 2} strokeLinecap="round" strokeLinejoin="round" />
-      <Path d={GROUND.main} fill="none" stroke="#fff" strokeWidth={HALF.main * 2} strokeLinecap="round" strokeLinejoin="round" />
-    </>
-  );
-});
-
-// labels: main streets first, then the most straight room; a label needs more room than its text
-const LABEL_ORDER = [...LABELS].sort((a, b) => (streetById(a[0]).cls === 'main' ? 0 : 1) - (streetById(b[0]).cls === 'main' ? 0 : 1) || b[4] - a[4]);
-const textW = (str) => str.length * 6.6 + 2;
+const BASE_MAP_STYLE = 'https://tiles.openfreemap.org/styles/positron';
+const ROUTE_ARROW_IMG = require('../assets/route-arrow.png');
 
 function MapButton({ icon, label, onPress }) {
   return (
-    <Pressable onPress={onPress} accessibilityRole="button" accessibilityLabel={label}
-      style={({ pressed }) => ({ width: s(44), height: s(44), backgroundColor: pressed ? C.pressBlue : '#fff', borderWidth: bw(2), borderColor: C.blue, borderRadius: ms(8, 0.4), alignItems: 'center', justifyContent: 'center' })}>
+    <Pressable
+      onPress={onPress}
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      style={({ pressed }) => ({
+        width: s(44),
+        height: s(44),
+        backgroundColor: pressed ? C.pressBlue : '#fff',
+        borderWidth: bw(2),
+        borderColor: C.blue,
+        borderRadius: ms(8, 0.4),
+        alignItems: 'center',
+        justifyContent: 'center',
+        elevation: 3,
+        shadowColor: '#000',
+        shadowOpacity: 0.12,
+        shadowRadius: 4,
+        shadowOffset: { width: 0, height: 2 },
+      })}
+    >
       <Ico n={icon} s={20} c={C.blue} w={icon === 'locate' ? 2.6 : 3} />
     </Pressable>
   );
 }
 
-function YouPulse({ x, y }) {
-  const a = useRef(new Animated.Value(0)).current;
+const YouDot = memo(function YouDot({ heading }) {
+  const anim = useRef(new Animated.Value(0)).current;
   useEffect(() => {
-    const loop = Animated.loop(Animated.timing(a, { toValue: 1, duration: 2000, easing: Easing.out(Easing.ease), useNativeDriver: true }));
+    const loop = Animated.loop(
+      Animated.timing(anim, {
+        toValue: 1,
+        duration: 2000,
+        easing: Easing.out(Easing.ease),
+        useNativeDriver: true,
+      }),
+    );
     loop.start();
     return () => loop.stop();
-  }, [a]);
+  }, [anim]);
+
+  const hasHeading = typeof heading === 'number' && Number.isFinite(heading);
+
   return (
-    <Animated.View pointerEvents="none" style={{
-      position: 'absolute', left: x - 15, top: y - 15, width: 30, height: 30, borderRadius: 15, backgroundColor: C.blue,
-      opacity: a.interpolate({ inputRange: [0, 1], outputRange: [0.28, 0] }),
-      transform: [{ scale: a.interpolate({ inputRange: [0, 1], outputRange: [0.55, 1.7] }) }],
-    }} />
+    <View style={{ width: 42, height: 42, alignItems: 'center', justifyContent: 'center' }} pointerEvents="none">
+      <Animated.View
+        style={{
+          position: 'absolute',
+          width: 30,
+          height: 30,
+          borderRadius: 15,
+          backgroundColor: C.blue,
+          opacity: anim.interpolate({ inputRange: [0, 1], outputRange: [0.32, 0] }),
+          transform: [{ scale: anim.interpolate({ inputRange: [0, 1], outputRange: [0.55, 1.7] }) }],
+        }}
+      />
+      {hasHeading ? (
+        <View
+          pointerEvents="none"
+          style={{
+            position: 'absolute',
+            width: 42,
+            height: 42,
+            alignItems: 'center',
+            transform: [{ rotate: `${Math.round(heading)}deg` }],
+          }}
+        >
+          <View
+            style={{
+              width: 0,
+              height: 0,
+              borderLeftWidth: 6,
+              borderRightWidth: 6,
+              borderBottomWidth: 10,
+              borderLeftColor: 'transparent',
+              borderRightColor: 'transparent',
+              borderBottomColor: C.blue,
+              marginTop: 1,
+            }}
+          />
+        </View>
+      ) : null}
+      <View
+        style={{
+          width: 18,
+          height: 18,
+          borderRadius: 9,
+          backgroundColor: C.blue,
+          borderWidth: 3.5,
+          borderColor: '#fff',
+        }}
+      />
+    </View>
   );
+});
+
+const EMPTY_FC = { type: 'FeatureCollection', features: [] };
+
+const FlowingRouteArrows = memo(function FlowingRouteArrows({ routeCoordinates, liveZoom }) {
+  const [arrowPhase, setArrowPhase] = useState(0);
+  const routeSampler = useMemo(
+    () => prepareRouteSampler(routeCoordinates),
+    [routeCoordinates],
+  );
+
+  useEffect(() => {
+    if (!routeSampler) {
+      setArrowPhase(0);
+      return undefined;
+    }
+    const timer = setInterval(() => {
+      setArrowPhase((prev) => (prev + 50 / 900) % 1);
+    }, 50);
+    return () => clearInterval(timer);
+  }, [routeSampler]);
+
+  const routeArrowsGeoJSON = useMemo(() => {
+    if (!routeSampler) return EMPTY_FC;
+    const metersPerPx =
+      (156543.03 * Math.cos((routeSampler.centerLat * Math.PI) / 180)) /
+      Math.pow(2, liveZoom);
+    const spacingMeters = Math.max(8, 26 * metersPerPx);
+    return sampleRouteArrowsGeoJSON(routeSampler, arrowPhase, spacingMeters, 55);
+  }, [routeSampler, arrowPhase, liveZoom]);
+
+  return (
+    <GeoJSONSource id="active-route-arrows-src" data={routeArrowsGeoJSON}>
+      <Layer
+        id="route-arrows-layer"
+        type="symbol"
+        layout={{
+          'icon-image': 'route-arrow',
+          'icon-size': 0.24,
+          'icon-rotate': ['get', 'bearing'],
+          'icon-rotation-alignment': 'map',
+          'icon-pitch-alignment': 'map',
+          'icon-allow-overlap': true,
+          'icon-ignore-placement': true,
+        }}
+      />
+    </GeoJSONSource>
+  );
+});
+
+const SpacePin = memo(function SpacePin({ active, tight, stale, fresh, matchedVehicle, reported, isBackend, onPress }) {
+  const fill = reported
+    ? C.greyLt
+    : isBackend
+      ? (matchedVehicle ? C.green : C.blue)
+      : (tight || stale ? C.greyLt : matchedVehicle ? C.green : C.blue);
+  return (
+    <Pressable
+      onPress={onPress}
+      hitSlop={8}
+      accessibilityRole="button"
+      style={{ padding: 4 }}
+    >
+      <View
+        style={{
+          width: matchedVehicle ? 30 : 26,
+          height: matchedVehicle ? 30 : 26,
+          borderRadius: 7,
+          backgroundColor: fill,
+          borderWidth: active ? 2.5 : matchedVehicle ? 2 : 0,
+          borderColor: active ? C.ink : matchedVehicle ? '#fff' : 'transparent',
+          alignItems: 'center',
+          justifyContent: 'center',
+          elevation: matchedVehicle ? 4 : 1,
+        }}
+      >
+        <View
+          pointerEvents="none"
+          style={{
+            position: 'absolute',
+            top: 2,
+            left: 2,
+            right: 2,
+            bottom: 2,
+            borderRadius: 4,
+            borderWidth: 1.6,
+            borderColor: '#fff',
+          }}
+        />
+        <Text style={din(matchedVehicle ? 15 : 14, 0, '#fff', { textTransform: 'none', lineHeight: 17 })}>P</Text>
+      </View>
+      {!reported && ((fresh && !tight) || matchedVehicle) ? (
+        <View
+          style={{
+            position: 'absolute',
+            top: 0,
+            right: 0,
+            width: 11,
+            height: 11,
+            borderRadius: 6,
+            backgroundColor: C.green,
+            borderWidth: 2,
+            borderColor: '#fff',
+          }}
+        />
+      ) : null}
+    </Pressable>
+  );
+});
+
+const SavedPlacePin = memo(function SavedPlacePin({ place, selected, labelText, onPress }) {
+  const icon = place.label === 'HOME' ? 'home' : place.label === 'OFFICE' ? 'briefcase' : 'pin';
+  return (
+    <Pressable
+      onPress={onPress}
+      hitSlop={6}
+      accessibilityRole="button"
+      accessibilityLabel={labelText}
+      style={{ alignItems: 'center', padding: 2 }}
+    >
+      <View
+        style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          gap: 4,
+          paddingHorizontal: 8,
+          paddingVertical: 4,
+          borderRadius: 8,
+          backgroundColor: selected ? C.blue : '#fff',
+          borderWidth: 2,
+          borderColor: selected ? '#fff' : C.blue,
+          elevation: selected ? 6 : 3,
+          shadowColor: '#000',
+          shadowOpacity: 0.18,
+          shadowRadius: 4,
+          shadowOffset: { width: 0, height: 2 },
+        }}
+      >
+        <Ico n={icon} s={13} c={selected ? '#fff' : C.blue} w={2.6} />
+        <Text
+          numberOfLines={1}
+          style={[
+            din(10.5, 0.4, selected ? '#fff' : C.ink, { textTransform: 'none' }),
+            { maxWidth: 110 },
+          ]}
+        >
+          {labelText}
+        </Text>
+      </View>
+      <View
+        style={{
+          width: 0,
+          height: 0,
+          borderLeftWidth: 5,
+          borderRightWidth: 5,
+          borderTopWidth: 6,
+          borderLeftColor: 'transparent',
+          borderRightColor: 'transparent',
+          borderTopColor: selected ? C.blue : C.blue,
+          marginTop: -1,
+        }}
+      />
+    </Pressable>
+  );
+});
+
+const CarPin = memo(function CarPin({ label }) {
+  return (
+    <View style={{ alignItems: 'center' }} pointerEvents="none">
+      <View
+        style={{
+          paddingHorizontal: 10,
+          height: 26,
+          borderRadius: 6,
+          backgroundColor: C.blue,
+          borderWidth: 2.5,
+          borderColor: '#fff',
+          alignItems: 'center',
+          justifyContent: 'center',
+        }}
+      >
+        <Text style={din(12, 1, '#fff')}>{label}</Text>
+      </View>
+      <View
+        style={{
+          width: 0,
+          height: 0,
+          borderLeftWidth: 6,
+          borderRightWidth: 6,
+          borderTopWidth: 7,
+          borderLeftColor: 'transparent',
+          borderRightColor: 'transparent',
+          borderTopColor: C.blue,
+          marginTop: -1,
+        }}
+      />
+      <View
+        style={{
+          width: 10,
+          height: 10,
+          borderRadius: 5,
+          backgroundColor: C.ink,
+          borderWidth: 2,
+          borderColor: '#fff',
+          marginTop: 1,
+        }}
+      />
+    </View>
+  );
+});
+
+function toBounds(points) {
+  const lngs = points.map((pt) => pt[0]);
+  const lats = points.map((pt) => pt[1]);
+  const west = Math.min(...lngs);
+  const east = Math.max(...lngs);
+  const south = Math.min(...lats);
+  const north = Math.max(...lats);
+  const padLon = Math.max(0.0005, (east - west) * 0.12);
+  const padLat = Math.max(0.0005, (north - south) * 0.12);
+  return [west - padLon, south - padLat, east + padLon, north + padLat];
 }
 
 export function KerbMap(p) {
   const t = useT();
-  const [size, setSize] = useState({ w: 357, h: typeof p.height === 'number' ? vs(p.height) : 260 });
-  const startFocus = p.focus ?? netPt(p.you ?? YOU0);
-  const [view, setView] = useState({ cx: startFocus.x, cy: startFocus.y, k: ZOOMS[p.zoom ?? 1] });
-  const target = useRef(view);
-  const live = useRef(view);
+  const cameraRef = useRef(null);
+  const [mapReady, setMapReady] = useState(false);
   const [dirty, setDirty] = useState(false);
-  const raf = useRef(0);
-  const moved = useRef(false);
-  const propsRef = useRef(p);
-  propsRef.current = p;
+  const initialZoom = ZOOMS[p.zoom ?? 1] ?? ZOOMS[1];
+  const currentZoomRef = useRef(initialZoom);
+  const hasCenteredRef = useRef(false);
+  const lastPlaceKeyRef = useRef(null);
+  const [liveZoom, setLiveZoom] = useState(initialZoom);
+  const [liveBearing, setLiveBearing] = useState(0);
 
-  const onLayout = useCallback((e) => {
-    const { width, height } = e.nativeEvent.layout;
-    setSize((o) => (Math.abs(o.w - width) < 1 && Math.abs(o.h - height) < 1 ? o : { w: Math.max(120, width), h: Math.max(120, height) }));
-  }, []);
+  const spreadPlaces = useMemo(
+    () => spreadOverlappingPlaces(p.savedPlaces ?? []),
+    [p.savedPlaces],
+  );
 
-  const loop = useCallback(() => {
-    const a = live.current, b = target.current;
-    const e = 0.2;
-    const n = { cx: a.cx + (b.cx - a.cx) * e, cy: a.cy + (b.cy - a.cy) * e, k: a.k + (b.k - a.k) * e };
-    const done = Math.abs(b.cx - n.cx) < 0.3 && Math.abs(b.cy - n.cy) < 0.3 && Math.abs(b.k - n.k) < 0.003;
-    live.current = done ? b : n;
-    setView(live.current);
-    raf.current = done ? 0 : requestAnimationFrame(loop);
-  }, []);
-  const go = useCallback((v, instant = false) => {
-    target.current = v;
-    if (instant) { live.current = v; setView(v); return; }
-    if (!raf.current) raf.current = requestAnimationFrame(loop);
-  }, [loop]);
-  useEffect(() => () => cancelAnimationFrame(raf.current), []);
+  const activeRadiusTarget = p.alertSession ?? p.selectedPlace ?? p.selectedRoad ?? null;
 
-  // where the map wants to look, from the props
-  const fitKey = p.fit ? p.fit.map((q) => `${Math.round(q.x)},${Math.round(q.y)}`).join('|') : '';
-  const focusKey = p.focus ? `${Math.round(p.focus.x)},${Math.round(p.focus.y)}` : p.you ? `${Math.round(netPt(p.you).x / 12)}` : '';
-  const home = useCallback(() => {
-    if (p.fit && p.fit.length) {
-      // the box of the points and the whole route; at the second pass the badges and the car's label
-      const frame = (k0) => {
-        const pts = [...p.fit, ...(p.route?.pts ?? [])];
-        if (k0) {
-          for (const sp of p.spaces ?? []) {
-            const kb = spaceKerb(sp), off = HALF[streetById(sp.street).cls] + 1.4 + 21 / k0;
-            pts.push({ x: kb.mid.x + kb.n.x * off, y: kb.mid.y + kb.n.y * off });
-          }
-        }
-        if (k0 && p.carAt) { const c = netPt(p.carAt.pos); pts.push({ x: c.x - 32 / k0, y: c.y - 34 / k0 }, { x: c.x + 32 / k0, y: c.y }); }
-        const xs = pts.map((q) => q.x), ys = pts.map((q) => q.y);
-        const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
-        const bw_ = Math.max(40, x1 - x0), bh = Math.max(40, y1 - y0);
-        const padR = p.hideControls ? 40 : 92;
-        const k = clampK(Math.min((size.w - 40 - padR) / bw_, (size.h - 96) / bh));
-        return { cx: (x0 + x1) / 2 + (padR - 40) / 2 / k, cy: (y0 + y1) / 2 + 4 / k, k };
-      };
-      return frame(frame(0).k);
+  const placeRadiusGeoJSON = useMemo(() => {
+    if (!activeRadiusTarget) return EMPTY_FC;
+    return radiusCircleGeoJSON(
+      activeRadiusTarget.longitude,
+      activeRadiusTarget.latitude,
+      p.placeRadiusMeters ?? 400,
+    );
+  }, [activeRadiusTarget, p.placeRadiusMeters]);
+
+  const alertCenter = p.alertSpot ?? p.alertSession;
+  const selectedPlaceKey = alertCenter ? JSON.stringify([p.alertSession?.sessionId,alertCenter.latitude,alertCenter.longitude]) : activeRadiusTarget
+    ? `${activeRadiusTarget.id ?? activeRadiusTarget.key ?? 'road'}:${p.placeRadiusMeters ?? 400}`
+    : null;
+
+  const pickedLngLat = useMemo(
+    () =>
+      p.pickedCoord &&
+      typeof p.pickedCoord.longitude === 'number' &&
+      typeof p.pickedCoord.latitude === 'number'
+        ? [p.pickedCoord.longitude, p.pickedCoord.latitude]
+        : null,
+    [p.pickedCoord],
+  );
+
+  const youLngLat = useMemo(
+    () => (p.you ? posToLngLat(p.you) : null),
+    [p.you],
+  );
+
+  const carLngLat = useMemo(
+    () => (p.carAt ? posToLngLat(p.carAt.pos) : null),
+    [p.carAt],
+  );
+
+  const initialCenter = useMemo(() => {
+    if (p.focus) return posToLngLat(p.focus);
+    if (youLngLat) return youLngLat;
+    return [DEFAULT_REGION.longitude, DEFAULT_REGION.latitude];
+  }, [p.focus, youLngLat]);
+
+  const routeCoordinates = useMemo(() => {
+    if (!p.route) return [];
+    if (Array.isArray(p.route.lngLats) && p.route.lngLats.length >= 2) {
+      return p.route.lngLats;
     }
-    const f = p.focus ?? netPt(p.you ?? YOU0);
-    return { cx: f.x, cy: f.y, k: ZOOMS[p.zoom ?? 1] };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [fitKey, focusKey, p.zoom, size.w, size.h]);
-  useEffect(() => { go(home()); setDirty(false); }, [home, go]);
+    if (Array.isArray(p.route.pts) && p.route.pts.length >= 2) {
+      return p.route.pts.map(xyToLngLat);
+    }
+    return [];
+  }, [p.route]);
 
-  const W = size.w, H = size.h, k = view.k;
-  const X = (x) => (x - view.cx) * k + W / 2;
-  const Y = (y) => (y - view.cy) * k + H / 2;
-  const pt = (q) => `${X(q.x).toFixed(1)},${Y(q.y).toFixed(1)}`;
+  const routeGeoJSON = useMemo(() => {
+    if (routeCoordinates.length < 2) {
+      return { type: 'FeatureCollection', features: [] };
+    }
+    return {
+      type: 'FeatureCollection',
+      features: [
+        {
+          type: 'Feature',
+          id: 'active-route',
+          properties: {},
+          geometry: { type: 'LineString', coordinates: routeCoordinates },
+        },
+      ],
+    };
+  }, [routeCoordinates]);
 
-  // gestures: pan with one finger, pinch with two; a tap stays a tap
-  const gesture = useRef({ dx: 0, dy: 0, pinch: 0 });
-  const responder = useMemo(() => PanResponder.create({
-    onStartShouldSetPanResponder: () => false,
-    onMoveShouldSetPanResponder: (e, g) => propsRef.current.interactive !== false && (Math.hypot(g.dx, g.dy) > 5 || e.nativeEvent.touches.length === 2),
-    onMoveShouldSetPanResponderCapture: (e, g) => propsRef.current.interactive !== false && (Math.hypot(g.dx, g.dy) > 5 || e.nativeEvent.touches.length === 2),
-    onPanResponderTerminationRequest: () => false,
-    onPanResponderGrant: () => { gesture.current = { dx: 0, dy: 0, pinch: 0 }; moved.current = true; },
-    onPanResponderMove: (e, g) => {
-      const touches = e.nativeEvent.touches;
-      if (touches.length >= 2) {
-        const d = Math.hypot(touches[0].pageX - touches[1].pageX, touches[0].pageY - touches[1].pageY);
-        const prev = gesture.current.pinch;
-        gesture.current.pinch = d;
-        if (prev > 8) { go({ ...live.current, k: clampK(live.current.k * (d / prev)) }, true); setDirty(true); }
-        gesture.current.dx = g.dx; gesture.current.dy = g.dy;
+  const localStreetsGeoJSON = useMemo(() => getLocalStreetsGeoJSON(), []);
+
+  const takenKerbsGeoJSON = useMemo(() => {
+    const features = (p.allSpaces ?? [])
+      .filter((sp) => sp.status !== 'free')
+      .map((sp) => spaceKerbGeoJSONFeature(sp, { status: sp.status }));
+    return { type: 'FeatureCollection', features };
+  }, [p.allSpaces]);
+
+  const freeKerbsGeoJSON = useMemo(() => {
+    const repSet = new Set(Array.isArray(p.reportedIds) ? p.reportedIds : []);
+    const features = (p.spaces ?? []).map((sp) => {
+      const tt = tier(ageMin(sp, p.now));
+      const tight = !fits(p.car, sp);
+      const isRep = Boolean(sp.isReported ?? repSet.has(sp.id));
+      const isGray = isRep || (!sp.isBackend && (tight || tt === 'g3'));
+      return spaceKerbGeoJSONFeature(sp, {
+        color: isGray ? C.greyLt : C.green,
+        opacity: !sp.isBackend && tt === 'g2' && !tight ? 0.72 : 1,
+        width: p.selected === sp.id ? 7 : 5,
+      });
+    });
+    return { type: 'FeatureCollection', features };
+  }, [p.spaces, p.now, p.car, p.selected, p.reportedIds]);
+
+  // Compute target camera view from props (`fit`, `focus`, `you`, `zoom`)
+  const targetFitPoints = useMemo(() => {
+    if (p.followUser) return [];
+    const pts = [];
+    if (Array.isArray(p.fit) && p.fit.length) {
+      for (const q of p.fit) pts.push(posToLngLat(q));
+    }
+    for (const coord of routeCoordinates) pts.push(coord);
+    return pts;
+  }, [p.followUser, p.fit, routeCoordinates]);
+
+  const fitKey = targetFitPoints.map((c) => `${c[0].toFixed(4)},${c[1].toFixed(4)}`).join('|');
+  const focusLngLat = useMemo(
+    () => (p.focus ? posToLngLat(p.focus) : youLngLat ?? [DEFAULT_REGION.longitude, DEFAULT_REGION.latitude]),
+    [p.focus, youLngLat],
+  );
+  const focusKey = `${focusLngLat[0].toFixed(5)},${focusLngLat[1].toFixed(5)}`;
+
+  const recenterCamera = useCallback(
+    (animated = true, force = false) => {
+      if (!cameraRef.current) return;
+      const duration = animated ? 420 : 0;
+
+      if (targetFitPoints.length >= 2 && (!p.followUser || !youLngLat)) {
+        const bounds = toBounds(targetFitPoints);
+        const spanDeg = Math.max(bounds[2] - bounds[0], bounds[3] - bounds[1], 0.0005);
+        const fitZoom = Math.max(8, Math.min(18.5, Math.log2(360 / spanDeg) - 0.5));
+        currentZoomRef.current = fitZoom;
+        setLiveZoom(fitZoom);
+        cameraRef.current.fitBounds(bounds, {
+          padding: {
+            top: 32 + (p.controlsTopOffset ?? 0),
+            right: p.hideControls ? 28 : 74,
+            bottom: 32,
+            left: 28,
+          },
+          duration,
+          easing: animated ? 'ease' : undefined,
+        });
+        hasCenteredRef.current = true;
+        if (force) setDirty(false);
         return;
       }
-      gesture.current.pinch = 0;
-      const ddx = g.dx - gesture.current.dx, ddy = g.dy - gesture.current.dy;
-      gesture.current.dx = g.dx; gesture.current.dy = g.dy;
-      const a = live.current;
-      const v = {
-        ...a,
-        cx: Math.max(PAN.x0, Math.min(PAN.x1, a.cx - ddx / a.k)),
-        cy: Math.max(PAN.y0, Math.min(PAN.y1, a.cy - ddy / a.k)),
-      };
-      go(v, true); setDirty(true);
-    },
-    onPanResponderRelease: () => { setTimeout(() => { moved.current = false; }, 60); },
-    onPanResponderTerminate: () => { setTimeout(() => { moved.current = false; }, 60); },
-  }), [go]);
-  const zoomBy = (f) => { go({ ...target.current, k: clampK(target.current.k * f) }); setDirty(true); };
 
-  const sel = p.selected;
-  const scaleM = [25, 50, 100, 200, 400].find((m) => m * k >= 44) ?? 400;
-  const chev = [];
-  if (p.route) {
-    let carry = 18;
-    for (const sg of p.route.segs) {
-      const L = sg.len * k;
-      const ang = (Math.atan2(sg.b.y - sg.a.y, sg.b.x - sg.a.x) * 180) / Math.PI;
-      for (let d = carry; d < L; d += 40) {
-        const u = d / L;
-        chev.push({ x: X(sg.a.x + (sg.b.x - sg.a.x) * u), y: Y(sg.a.y + (sg.b.y - sg.a.y) * u), a: ang });
+      if (selectedPlaceKey && activeRadiusTarget) {
+        const rad = p.placeRadiusMeters ?? 400;
+        const radZoom = rad >= 800 ? 14.3 : rad >= 400 ? 15.2 : 16.1;
+        if (lastPlaceKeyRef.current !== selectedPlaceKey || force) {
+          lastPlaceKeyRef.current = selectedPlaceKey;
+          currentZoomRef.current = radZoom;
+          setLiveZoom(radZoom);
+          cameraRef.current.easeTo({
+            center: alertCenter ? [alertCenter.longitude,alertCenter.latitude] : [activeRadiusTarget.longitude, activeRadiusTarget.latitude],
+            zoom: radZoom,
+            duration,
+            easing: animated ? 'ease' : undefined,
+          });
+          hasCenteredRef.current = true;
+          if (force) setDirty(false);
+          return;
+        }
+      } else {
+        lastPlaceKeyRef.current = null;
       }
-      carry = (((carry - L) % 40) + 40) % 40 || 40;
-      if (carry > 40) carry = 18;
-    }
-  }
-  const youPt = p.you ? netPt(p.you) : null;
-  const showBuildings = k >= 0.85;
-  const ground = useMemo(() => <Ground buildings={showBuildings} />, [showBuildings]);
 
-  // street labels, placed where there is room (see the web build for the reasoning)
-  const labels = [];
-  const blocked = [];
-  if (youPt) blocked.push({ x: X(youPt.x), y: Y(youPt.y), r: 13 });
-  if (p.carAt) { const c = netPt(p.carAt.pos); blocked.push({ x: X(c.x), y: Y(c.y) - 20, r: 32 }); }
-  for (const sp of p.spaces ?? []) {
-    const kb = spaceKerb(sp), off = HALF[streetById(sp.street).cls] + 1.4;
-    blocked.push({ x: X(kb.mid.x + kb.n.x * off) + kb.n.x * 21, y: Y(kb.mid.y + kb.n.y * off) + kb.n.y * 21, r: 18 });
-  }
-  for (const sp of p.spaces ?? []) {
-    const kb = spaceKerb(sp), off = HALF[streetById(sp.street).cls] + 1.4;
-    for (const q of [kb.a, kb.mid, kb.b]) blocked.push({ x: X(q.x + kb.n.x * off), y: Y(q.y + kb.n.y * off), r: 4 });
-  }
-  if (!p.hideControls) blocked.push({ x: W - 28, y: 50, r: 40 });
-  if (p.route) {
-    for (const sg of p.route.segs) {
-      const n = Math.ceil((sg.len * k) / 10);
-      for (let i = 0; i <= n; i += 1) blocked.push({ x: X(sg.a.x + ((sg.b.x - sg.a.x) * i) / n), y: Y(sg.a.y + ((sg.b.y - sg.a.y) * i) / n), r: 5 });
+      if (!hasCenteredRef.current) {
+        const startZoom = ZOOMS[p.zoom ?? 1] ?? ZOOMS[1];
+        currentZoomRef.current = startZoom;
+        setLiveZoom(startZoom);
+        cameraRef.current.setStop({
+          center: focusLngLat,
+          zoom: startZoom,
+          duration,
+          easing: animated ? 'ease' : undefined,
+        });
+        hasCenteredRef.current = true;
+      } else {
+        // Keep the user's current zoom level while moving center to follow the live pointer
+        cameraRef.current.easeTo({
+          center: focusLngLat,
+          duration,
+          easing: animated ? 'ease' : undefined,
+        });
+      }
+      if (force) setDirty(false);
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [fitKey, focusKey, selectedPlaceKey, p.followUser, p.zoom, p.hideControls, p.controlsTopOffset],
+  );
+
+  useEffect(() => {
+    if (selectedPlaceKey) {
+      setDirty(false);
     }
-  }
-  for (let i = 0; i < LABEL_ORDER.length && labels.length < 10; i += 1) {
-    const [sid, x, y, a, room] = LABEL_ORDER[i];
-    const name = streetById(sid).short.toUpperCase();
-    const w = textW(name);
-    if (room * k < w + 14) continue;
-    const sx = X(x), sy = Y(y), rad = (a * Math.PI) / 180;
-    const hx = (w / 2) * Math.abs(Math.cos(rad)) + 6, hy = (w / 2) * Math.abs(Math.sin(rad)) + 6;
-    if (sx - hx < 4 || sx + hx > W - 4 || sy - hy < 4 || sy + hy > H - 30) continue;
-    const discs = [-0.46, -0.23, 0, 0.23, 0.46].map((f) => ({ x: sx + Math.cos(rad) * w * f, y: sy + Math.sin(rad) * w * f }));
-    if (discs.some((d) => blocked.some((q) => Math.hypot(q.x - d.x, q.y - d.y) < q.r + 7))) continue;
-    if (labels.some((l) => l.sid === sid && Math.hypot(l.x - sx, l.y - sy) < 220)) continue;
-    labels.push({ key: i, x: sx, y: sy, a, name, sid });
-    for (const d of discs) blocked.push({ ...d, r: 7 });
-  }
+  }, [selectedPlaceKey]);
+
+  useEffect(() => {
+    if (!mapReady) return;
+    if (dirty && !selectedPlaceKey) return;
+    recenterCamera(hasCenteredRef.current, false);
+  }, [mapReady, dirty, selectedPlaceKey, recenterCamera]);
+
+  const zoomBy = useCallback((delta) => {
+    if (!cameraRef.current) return;
+    const nextZoom = Math.max(3, Math.min(20, currentZoomRef.current + delta));
+    currentZoomRef.current = nextZoom;
+    setLiveZoom(nextZoom);
+    cameraRef.current.zoomTo(nextZoom, { duration: 220, easing: 'ease' });
+  }, []);
+
+  const syncCameraFromEvent = useCallback((e) => {
+    const z = e?.nativeEvent?.zoom;
+    if (typeof z === 'number' && Number.isFinite(z)) {
+      currentZoomRef.current = z;
+      setLiveZoom((prev) => (Math.abs(prev - z) >= 0.15 ? z : prev));
+    }
+    const b = e?.nativeEvent?.bearing;
+    if (typeof b === 'number' && Number.isFinite(b)) {
+      setLiveBearing((prev) => (Math.abs(prev - b) >= 1 ? b : prev));
+    }
+  }, []);
+
+  const onRegionIsChanging = useCallback((e) => {
+    syncCameraFromEvent(e);
+  }, [syncCameraFromEvent]);
+
+  const onRegionDidChange = useCallback((e) => {
+    syncCameraFromEvent(e);
+    if (e?.nativeEvent?.userInteraction) {
+      const center = e?.nativeEvent?.center;
+      if (Array.isArray(center) && center.length >= 2 && youLngLat) {
+        const pannedMeters = haversineMeters(
+          center[1],
+          center[0],
+          youLngLat[1],
+          youLngLat[0],
+        );
+        // Pinch-zooming or 360-rotating near the pointer keeps follow-mode active; only panning away pauses follow
+        if (pannedMeters > 45) {
+          setDirty(true);
+        }
+      } else {
+        setDirty(true);
+      }
+    }
+  }, [syncCameraFromEvent, youLngLat]);
 
   const frameStyle = p.flush
     ? null
     : { borderWidth: bw(3), borderColor: C.blue, borderRadius: ms(10, 0.4) };
 
+  const controlsTop = 8 + (p.controlsTopOffset ?? 0);
+
   return (
     <View
-      {...responder.panHandlers}
-      onLayout={onLayout}
       accessible
       accessibilityRole="image"
       accessibilityLabel={p.label ?? t('Map of the streets around you', 'Karte der Straßen um dich herum')}
-      style={[{ backgroundColor: C.mapBg, overflow: 'hidden' }, frameStyle, p.fill ? { flex: 1, minHeight: 0 } : { height: vs(p.height ?? 260) }, p.style]}
+      style={[
+        { backgroundColor: C.mapBg, overflow: 'hidden' },
+        frameStyle,
+        p.fill ? { flex: 1, minHeight: 0 } : { height: vs(p.height ?? 260) },
+        p.style,
+      ]}
     >
-      <Svg width={W} height={H} viewBox={`0 0 ${W} ${H}`}>
-        <Rect width={W} height={H} fill={C.mapBg} />
-        <G transform={`translate(${(W / 2 - view.cx * k).toFixed(2)} ${(H / 2 - view.cy * k).toFixed(2)}) scale(${k.toFixed(4)})`}>{ground}</G>
+      <Map
+        mapStyle={BASE_MAP_STYLE}
+        style={{ flex: 1 }}
+        attribution={false}
+        logo={false}
+        compass={p.interactive !== false}
+        compassPosition={{ top: 8 + (p.controlsTopOffset ?? 0), left: 8 }}
+        dragPan={p.interactive !== false}
+        touchZoom={p.interactive !== false}
+        doubleTapZoom={p.interactive !== false}
+        doubleTapHoldZoom={p.interactive !== false}
+        touchRotate={p.interactive !== false}
+        touchPitch={p.interactive !== false}
+        onDidFinishLoadingMap={() => setMapReady(true)}
+        onRegionIsChanging={onRegionIsChanging}
+        onRegionDidChange={onRegionDidChange}
+        onPress={(e) => {
+          if (!p.onMapPress) return;
+          const c = e?.geometry?.coordinates ?? e?.nativeEvent?.lngLat;
+          if (Array.isArray(c) && c.length >= 2 && Number.isFinite(c[0]) && Number.isFinite(c[1])) {
+            p.onMapPress({ longitude: c[0], latitude: c[1] });
+          }
+        }}
+      >
+        <Camera
+          ref={cameraRef}
+          initialViewState={{
+            center: initialCenter,
+            zoom: ZOOMS[p.zoom ?? 1] ?? ZOOMS[1],
+          }}
+          minZoom={3}
+          maxZoom={20}
+        />
 
-        {(p.allSpaces ?? []).filter((sp) => sp.status !== 'free').map((sp) => {
-          const kb = spaceKerb(sp), off = HALF[streetById(sp.street).cls] + 1.4;
-          return <Line key={'t' + sp.id} x1={X(kb.a.x + kb.n.x * off)} y1={Y(kb.a.y + kb.n.y * off)} x2={X(kb.b.x + kb.n.x * off)} y2={Y(kb.b.y + kb.n.y * off)} stroke={C.casing} strokeWidth={3} opacity={0.9} />;
-        })}
+        {/* Local Ehrenfeld road network (guarantees crisp Signalblau streets even offline) */}
+        <GeoJSONSource id="local-streets-src" data={localStreetsGeoJSON}>
+          <Layer
+            id="local-streets-casing"
+            type="line"
+            layout={{ 'line-cap': 'round', 'line-join': 'round' }}
+            paint={{
+              'line-color': C.casing,
+              'line-width': ['case', ['==', ['get', 'cls'], 'main'], 11, 7],
+              'line-opacity': 0.5,
+            }}
+          />
+          <Layer
+            id="local-streets-fill"
+            type="line"
+            layout={{ 'line-cap': 'round', 'line-join': 'round' }}
+            paint={{
+              'line-color': '#FFFFFF',
+              'line-width': ['case', ['==', ['get', 'cls'], 'main'], 8, 5],
+              'line-opacity': 0.65,
+            }}
+          />
+        </GeoJSONSource>
 
-        {labels.map((l) => (
-          <G key={l.key} transform={`translate(${l.x.toFixed(1)},${l.y.toFixed(1)}) rotate(${l.a})`}>
-            <SvgText textAnchor="middle" y={3.2} fontFamily={F.din} fontSize={9.5} letterSpacing={1.5} fill="#fff" stroke="#fff" strokeWidth={3} strokeLinejoin="round">{l.name}</SvgText>
-            <SvgText textAnchor="middle" y={3.2} fontFamily={F.din} fontSize={9.5} letterSpacing={1.5} fill="#7A8598">{l.name}</SvgText>
-          </G>
-        ))}
+        {/* Occupied / taken kerb lines */}
+        <GeoJSONSource id="taken-kerbs-src" data={takenKerbsGeoJSON}>
+          <Layer
+            id="taken-kerbs-line"
+            type="line"
+            paint={{
+              'line-color': C.casing,
+              'line-width': 3,
+              'line-opacity': 0.9,
+            }}
+          />
+        </GeoJSONSource>
 
+        {/* Free parking kerb lines */}
+        <GeoJSONSource id="free-kerbs-src" data={freeKerbsGeoJSON}>
+          <Layer
+            id="free-kerbs-casing"
+            type="line"
+            paint={{
+              'line-color': '#FFFFFF',
+              'line-width': 9,
+            }}
+          />
+          <Layer
+            id="free-kerbs-line"
+            type="line"
+            paint={{
+              'line-color': ['get', 'color'],
+              'line-width': ['get', 'width'],
+              'line-opacity': ['get', 'opacity'],
+            }}
+          />
+        </GeoJSONSource>
+
+        {/* Active driving / walking route (dashed line on straight-line fallback, animated chevron arrows on OSRM route) */}
+        <Images images={{ 'route-arrow': ROUTE_ARROW_IMG }} />
+        <GeoJSONSource id="active-route-src" data={routeGeoJSON}>
+          <Layer
+            id="route-casing"
+            type="line"
+            layout={{ 'line-cap': 'round', 'line-join': 'round' }}
+            paint={{
+              'line-color': '#FFFFFF',
+              'line-width': p.route?.isFallback ? 10 : 14,
+            }}
+          />
+          {p.route?.isFallback ? (
+            <Layer
+              id="route-line-dashed"
+              type="line"
+              layout={{ 'line-cap': 'butt', 'line-join': 'round' }}
+              paint={{
+                'line-color': C.blue,
+                'line-width': 6,
+                'line-dasharray': [2.2, 1.8],
+              }}
+            />
+          ) : (
+            <Layer
+              id="route-line"
+              type="line"
+              layout={{ 'line-cap': 'round', 'line-join': 'round' }}
+              paint={{
+                'line-color': C.blue,
+                'line-width': 10,
+              }}
+            />
+          )}
+        </GeoJSONSource>
+        {!p.route?.isFallback ? (
+          <FlowingRouteArrows routeCoordinates={routeCoordinates} liveZoom={liveZoom} />
+        ) : null}
+
+        {/* Search radius circle around active Saved Place */}
+        <GeoJSONSource id="saved-place-radius-src" data={placeRadiusGeoJSON}>
+          <Layer
+            id="saved-place-radius-fill"
+            type="fill"
+            paint={{
+              'fill-color': C.blue,
+              'fill-opacity': 0.1,
+            }}
+          />
+          <Layer
+            id="saved-place-radius-stroke"
+            type="line"
+            paint={{
+              'line-color': C.blue,
+              'line-width': 2.5,
+              'line-opacity': 0.75,
+            }}
+          />
+        </GeoJSONSource>
+
+        {/* Interactive P badges for free slots */}
         {(p.spaces ?? []).map((sp) => {
-          const kb = spaceKerb(sp), off = HALF[streetById(sp.street).cls] + 1.4;
           const tt = tier(ageMin(sp, p.now));
           const tight = !fits(p.car, sp);
-          const col = tight || tt === 'g3' ? C.greyLt : C.green;
-          const x1 = X(kb.a.x + kb.n.x * off), y1 = Y(kb.a.y + kb.n.y * off), x2 = X(kb.b.x + kb.n.x * off), y2 = Y(kb.b.y + kb.n.y * off);
+          const isRep = Boolean(
+            sp.isReported ?? (Array.isArray(p.reportedIds) && p.reportedIds.includes(sp.id)),
+          );
+          const userVeh =
+            typeof p.userVehicleType === 'string' && p.userVehicleType.trim()
+              ? p.userVehicleType.trim().toUpperCase()
+              : null;
+          const slotVeh =
+            typeof sp.vehicleType === 'string' && sp.vehicleType.trim()
+              ? sp.vehicleType.trim().toUpperCase()
+              : null;
+          const matchedVehicle = Boolean(userVeh && slotVeh && userVeh === slotVeh);
           return (
-            <G key={'k' + sp.id}>
-              <Line x1={x1} y1={y1} x2={x2} y2={y2} stroke="#fff" strokeWidth={9} strokeLinecap="butt" />
-              <Line x1={x1} y1={y1} x2={x2} y2={y2} stroke={col} strokeWidth={sel === sp.id ? 7 : 5} strokeLinecap="butt" opacity={tt === 'g2' && !tight ? 0.72 : 1} strokeDasharray={tight ? '6 4' : undefined} />
-            </G>
+            <Marker
+              key={`pin-${sp.id}`}
+              id={`pin-${sp.id}`}
+              lngLat={spaceLngLat(sp)}
+              anchor="center"
+              onPress={() => p.onSelect?.(sp.id)}
+            >
+              <SpacePin
+                active={p.selected === sp.id}
+                tight={tight}
+                stale={tt === 'g3'}
+                fresh={tt === 'g1'}
+                matchedVehicle={matchedVehicle}
+                reported={isRep}
+                isBackend={sp.isBackend}
+                onPress={() => p.onSelect?.(sp.id)}
+              />
+            </Marker>
           );
         })}
 
-        {p.route && (
-          <G>
-            <Polyline points={p.route.pts.map(pt).join(' ')} fill="none" stroke="#fff" strokeWidth={12} strokeLinejoin="round" strokeLinecap="round" />
-            <Polyline points={p.route.pts.map(pt).join(' ')} fill="none" stroke={C.blue} strokeWidth={8} strokeLinejoin="round" strokeLinecap="round" />
-            {chev.map((c, i) => <Path key={i} d="M-3 -4L2 0L-3 4" fill="none" stroke="#fff" strokeWidth={2.2} strokeLinecap="square" transform={`translate(${c.x},${c.y}) rotate(${c.a})`} />)}
-          </G>
-        )}
-
-        {(p.spaces ?? []).map((sp) => {
-          const kb = spaceKerb(sp), off = HALF[streetById(sp.street).cls] + 1.4;
-          const tt = tier(ageMin(sp, p.now));
-          const bx = X(kb.mid.x + kb.n.x * off) + kb.n.x * 21, by = Y(kb.mid.y + kb.n.y * off) + kb.n.y * 21;
-          if (bx < -30 || bx > W + 30 || by < -30 || by > H + 30) return null;
-          const active = sel === sp.id;
-          const tight = !fits(p.car, sp);
+        {/* Saved Places markers (HOME, OFFICE, OTHER — offset cleanly when clustered) */}
+        {spreadPlaces.map((pl) => {
+          const labelText =
+            pl.label === 'HOME'
+              ? t('Home', 'Zuhause')
+              : pl.label === 'OFFICE'
+                ? t('Office', 'Büro')
+                : pl.name || t('Saved place', 'Ort');
           return (
-            <G key={'b' + sp.id} transform={`translate(${bx},${by})`} onPress={() => { if (!moved.current) p.onSelect?.(sp.id); }}>
-              <Circle r={24} fill="rgba(0,0,0,0.001)" />
-              <Rect x={-12} y={-12} width={24} height={24} rx={5} fill={tight || tt === 'g3' ? C.greyLt : C.blue} stroke={active ? C.ink : 'none'} strokeWidth={active ? 3 : 0} />
-              <Rect x={-9.5} y={-9.5} width={19} height={19} rx={3.5} fill="none" stroke="#fff" strokeWidth={1.8} />
-              <SvgText y={5.5} textAnchor="middle" fill="#fff" fontFamily={F.din} fontSize={15}>P</SvgText>
-              {tt === 'g1' && !tight ? <Circle cx={11} cy={-11} r={5.5} fill={C.green} stroke="#fff" strokeWidth={2} /> : null}
-            </G>
+            <Marker
+              key={`saved-place-${pl.id}`}
+              id={`saved-place-${pl.id}`}
+              lngLat={pl.displayLngLat}
+              anchor="bottom"
+              onPress={() => p.onSelectPlace?.(pl.id)}
+            >
+              <SavedPlacePin
+                place={pl}
+                selected={p.selectedPlace?.id === pl.id}
+                labelText={labelText}
+                onPress={() => p.onSelectPlace?.(pl.id)}
+              />
+            </Marker>
           );
         })}
 
-        {p.carAt && (() => {
-          const c = netPt(p.carAt.pos);
-          return (
-            <G transform={`translate(${X(c.x)},${Y(c.y) - 20})`}>
-              <Rect x={-30} y={-14} width={60} height={26} rx={6} fill={C.blue} stroke="#fff" strokeWidth={2.5} />
-              <Path d="M-6 12L0 19L6 12z" fill={C.blue} stroke="#fff" strokeWidth={2} />
-              <SvgText y={4.6} textAnchor="middle" fill="#fff" fontFamily={F.din} fontSize={13} letterSpacing={1}>{p.carAt.label}</SvgText>
-              <Circle cx={0} cy={26} r={5} fill={C.ink} stroke="#fff" strokeWidth={2} />
-            </G>
-          );
-        })()}
+        {/* Selected searched road marker */}
+        {p.selectedRoad && typeof p.selectedRoad.longitude === 'number' && typeof p.selectedRoad.latitude === 'number' ? (
+          <Marker
+            id="selected-road-marker"
+            lngLat={[p.selectedRoad.longitude, p.selectedRoad.latitude]}
+            anchor="bottom"
+          >
+            <SavedPlacePin
+              place={{ label: 'OTHER', name: p.selectedRoad.label }}
+              selected
+              labelText={p.selectedRoad.label}
+            />
+          </Marker>
+        ) : null}
 
-        {youPt && (
-          <G transform={`translate(${X(youPt.x)},${Y(youPt.y)})`}>
-            <Circle r={9} fill={C.blue} stroke="#fff" strokeWidth={3.5} />
-          </G>
-        )}
+        {/* Draft pin-drop coordinate marker when picking a new Saved Place */}
+        {pickedLngLat ? (
+          <Marker id="picked-place-marker" lngLat={pickedLngLat} anchor="bottom">
+            <CarPin label={t('PIN', 'ORT')} />
+          </Marker>
+        ) : null}
 
-        <G transform={`translate(${W - 14},${H - 16})`}>
-          <Rect x={-(scaleM * k) - 6} y={-12} width={scaleM * k + 12} height={22} rx={4} fill="rgba(255,255,255,.88)" />
-          <Path d={`M${-scaleM * k} -3v6h${scaleM * k}v-6`} fill="none" stroke={C.grey} strokeWidth={1.8} />
-          <SvgText x={(-scaleM * k) / 2} y={-4.5} textAnchor="middle" fill={C.grey} fontFamily={F.din} fontSize={8.5} letterSpacing={1}>{`${scaleM} M`}</SvgText>
-        </G>
-      </Svg>
+        {/* Parked car / leaving kerb pin */}
+        {carLngLat && p.carAt ? (
+          <Marker id="car-marker" lngLat={carLngLat} anchor="bottom">
+            <CarPin label={p.carAt.label} />
+          </Marker>
+        ) : null}
 
-      {youPt ? <YouPulse x={X(youPt.x)} y={Y(youPt.y)} /> : null}
+        {/* User live location dot (with directional heading cone adjusted for 360 map rotation) */}
+        {youLngLat ? (
+          <Marker id="you-marker" lngLat={youLngLat} anchor="center">
+            <YouDot
+              heading={
+                typeof p.heading === 'number' && Number.isFinite(p.heading)
+                  ? ((p.heading - liveBearing) % 360 + 360) % 360
+                  : null
+              }
+            />
+          </Marker>
+        ) : null}
+      </Map>
 
       {!p.hideControls && (
-        <View style={{ position: 'absolute', right: 8, top: 8, gap: 6 }}>
-          <MapButton icon="plus" label={t('Zoom in', 'Vergrößern')} onPress={() => zoomBy(1.5)} />
-          <MapButton icon="minus" label={t('Zoom out', 'Verkleinern')} onPress={() => zoomBy(1 / 1.5)} />
-          {dirty ? <MapButton icon="locate" label={t('Back to my position', 'Zurück zu meiner Position')} onPress={() => { go(home()); setDirty(false); }} /> : null}
+        <View style={{ position: 'absolute', right: 8, top: controlsTop, gap: 6, zIndex: 10 }}>
+          <MapButton icon="plus" label={t('Zoom in', 'Vergrößern')} onPress={() => zoomBy(1)} />
+          <MapButton icon="minus" label={t('Zoom out', 'Verkleinern')} onPress={() => zoomBy(-1)} />
+          {dirty ? (
+            <MapButton
+              icon="locate"
+              label={t('Back to my position', 'Zurück zu meiner Position')}
+              onPress={() => {
+                recenterCamera(true, true);
+                p.onLocate?.();
+              }}
+            />
+          ) : null}
         </View>
       )}
-      <View pointerEvents="none" style={{ position: 'absolute', left: 8, bottom: 8, backgroundColor: 'rgba(255,255,255,.88)', borderRadius: 4, paddingVertical: 3, paddingHorizontal: 7 }}>
-        <Text style={din(8, 0.9, C.grey)}>{t('© OpenStreetMap contributors', '© OpenStreetMap-Mitwirkende')}</Text>
+
+      <View
+        pointerEvents="none"
+        style={{
+          position: 'absolute',
+          left: 8,
+          bottom: 8,
+          backgroundColor: 'rgba(255,255,255,.88)',
+          borderRadius: 4,
+          paddingVertical: 3,
+          paddingHorizontal: 7,
+        }}
+      >
+        <Text style={din(8, 0.9, C.grey)}>
+          {t(
+            '© OpenFreeMap · OpenMapTiles · OpenStreetMap contributors',
+            '© OpenFreeMap · OpenMapTiles · OpenStreetMap-Mitwirkende',
+          )}
+        </Text>
       </View>
     </View>
   );

@@ -50,7 +50,7 @@ export function Gantry({ left, right, back, onBack }) {
 }
 
 /** One screen: safe area, gantry, scrolling content, an optional pinned foot. */
-export function Screen({ left, right, back, onBack, foot, children, pad0, noGantry, flush }) {
+export function Screen({ left, right, back, onBack, foot, children, pad0, noGantry, flush, refreshControl }) {
   const insets = useSafeAreaInsets();
   return (
     <SafeAreaView edges={['top']} style={{ flex: 1, backgroundColor: C.screen }}>
@@ -63,7 +63,8 @@ export function Screen({ left, right, back, onBack, foot, children, pad0, noGant
             style={{ flex: 1 }}
             contentContainerStyle={{ flexGrow: 1, paddingHorizontal: s(18), paddingTop: pad0 ? 0 : vs(16), paddingBottom: foot ? vs(24) : vs(30) + insets.bottom, gap: ms(14) }}
             showsVerticalScrollIndicator={false}
-            bounces={false}
+            refreshControl={refreshControl}
+            bounces={Boolean(refreshControl)}
             overScrollMode="never"
             keyboardShouldPersistTaps="handled"
           >
@@ -97,9 +98,20 @@ export function Btn({ kind = 'blue', icon, children, onPress, disabled, style, l
   if (kind === 'outline') {
     return (
       <Pressable onPress={onPress} disabled={disabled} accessibilityRole="button" accessibilityLabel={label}
-        style={({ pressed }) => [common, { minHeight: ms(60), backgroundColor: pressed ? C.pressBlue : '#fff', borderWidth: bw(3), borderColor: C.blue, borderRadius: ms(10, 0.4) }, pressed && { transform: [{ scale: 0.985 }] }, style]}>
+        style={({ pressed }) => [
+          common,
+          {
+            minHeight: ms(60),
+            backgroundColor: disabled ? C.bg : pressed ? C.pressBlue : '#fff',
+            borderWidth: bw(3),
+            borderColor: disabled ? C.line : C.blue,
+            borderRadius: ms(10, 0.4),
+          },
+          !disabled && pressed && { transform: [{ scale: 0.985 }] },
+          style,
+        ]}>
         {typeof children === 'string'
-          ? <Text style={[body(16.5, C.blue, { fontFamily: F.bodyMedium, textAlign: 'center', flexShrink: 1 })]}>{children}</Text>
+          ? <Text style={[body(16.5, disabled ? C.greyLt : C.blue, { fontFamily: F.bodyMedium, textAlign: 'center', flexShrink: 1 })]}>{children}</Text>
           : children}
       </Pressable>
     );
@@ -334,8 +346,8 @@ export function CountUp({ to, from = 0, style }) {
 }
 
 // ------------------------------------------------------------------ big P (the one-tap button)
-export function MegaP({ green, caption, onPress, fit }) {
-  const fill = green ? C.green : C.blue;
+export function MegaP({ green, caption, onPress, fit, disabled }) {
+  const fill = disabled ? C.greyLt : green ? C.green : C.blue;
   const inner = (
     <>
       <Text style={din(180, 0, '#fff', { textTransform: 'none', lineHeight: rf(180) * 1.02, textAlign: 'center' })}>P</Text>
@@ -345,9 +357,9 @@ export function MegaP({ green, caption, onPress, fit }) {
   const box = [{ alignItems: 'center', justifyContent: 'center', width: '100%' }, fit ? { flex: 1, minHeight: vs(220), maxHeight: vs(400) } : { height: vs(400) }];
   if (!onPress) return <SignBox fill={fill} inset={5} ring={6} radius={30} style={box}>{inner}</SignBox>;
   return (
-    <Pressable onPress={onPress} accessibilityRole="button" style={[fit ? { flex: 1, minHeight: vs(220), maxHeight: vs(400) } : null]}>
+    <Pressable onPress={onPress} disabled={disabled} accessibilityRole="button" style={[fit ? { flex: 1, minHeight: vs(220), maxHeight: vs(400) } : null]}>
       {({ pressed }) => (
-        <SignBox fill={fill} inset={5} ring={6} radius={30} style={[{ alignItems: 'center', justifyContent: 'center', width: '100%', flex: fit ? 1 : undefined, height: fit ? undefined : vs(400) }, pressed && { transform: [{ scale: 0.985 }] }]}>
+        <SignBox fill={fill} inset={5} ring={6} radius={30} style={[{ alignItems: 'center', justifyContent: 'center', width: '100%', flex: fit ? 1 : undefined, height: fit ? undefined : vs(400) }, !disabled && pressed && { transform: [{ scale: 0.985 }] }]}>
           {inner}
         </SignBox>
       )}

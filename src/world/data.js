@@ -1,6 +1,7 @@
 import { CARS, carById } from "../ui/cars";
 import { MIN, START, at } from "../lib/clock";
-import { atNo, kerbAt, netPt, quarterName, route, round10 } from "./geo";
+import { atNo, kerbAt, netPt, quarterName, route, round10, streetById } from "./geo";
+import { haversineMeters, posToLatLon } from "../lib/geoCoords";
 const DRIVE_SPEED = 2.7;
 const WALK_SPEED = 1.3;
 const FRESH_MAX = 45;
@@ -47,17 +48,51 @@ function makeSearchers() {
 }
 const YOU0 = atNo("koerner", "20").pos;
 const NOON_PARKED_AT = at(14, 59);
-const fits = (car, sp) => sp.slot >= carById(car).lengthM + SLACK;
-const spacePos = (sp) => sp.pos;
+const fits = (car, sp) => {
+  if (!sp) return true;
+  if (sp.isBackend && typeof sp.slot !== "number") return true;
+  return sp.slot >= carById(car).lengthM + SLACK;
+};
+const spacePos = (sp) => (sp?.isBackend ? { latitude: sp.latitude, longitude: sp.longitude } : sp.pos);
 const spaceKerb = (sp) => kerbAt(sp.pos, sp.kerbLen, sp.side);
-const spacePt = (sp) => netPt(spacePos(sp));
-const driveDist = (from, sp) => route(from, spacePos(sp)).len;
+const spacePt = (sp) => (sp?.isBackend ? { latitude: sp.latitude, longitude: sp.longitude } : netPt(spacePos(sp)));
+const driveDist = (from, sp) => {
+  if (sp?.isBackend || (from && typeof from.latitude === "number")) {
+    const a = posToLatLon(from);
+    const b = posToLatLon(sp);
+    return haversineMeters(a.latitude, a.longitude, b.latitude, b.longitude);
+  }
+  return route(from, spacePos(sp)).len;
+};
 const showDist = (m) => Math.max(10, round10(m));
-const ageMin = (sp, now) => sp.freedAt === null ? 999 : Math.max(0, Math.floor((now - sp.freedAt) / MIN));
+const ageMin = (sp, now) => {
+  if (!sp) return 999;
+  if (sp.isBackend) {
+    return sp.freedAtRealMs == null ? 0 : Math.max(0, Math.floor((Date.now() - sp.freedAtRealMs) / MIN));
+  }
+  return sp.freedAt === null ? 999 : Math.max(0, Math.floor((now - sp.freedAt) / MIN));
+};
+const spaceTitle = (sp) => {
+  if (!sp) return "";
+  if (sp.displayTitle) return sp.displayTitle;
+  const name = streetById(sp.street).short;
+  return sp.no ? `${name} ${sp.no}` : name;
+};
 function listed(spaces, now, car, from, maxDist, includeTight = false) {
-  return spaces.filter((s) => s.status === "free" && ageMin(s, now) <= FRESH_MAX && (includeTight || fits(car, s))).map((s) => ({ s, d: driveDist(from, s) })).filter((x) => maxDist === null || x.d <= maxDist).sort((x, y) => ageMin(x.s, now) - ageMin(y.s, now) || x.d - y.d).map((x) => x.s);
+  const free = spaces.filter(
+    (s) => s.status === "free" && (s.isBackend || ageMin(s, now) <= FRESH_MAX) && (includeTight || fits(car, s))
+  );
+  // Preserve backend vehicleType-prioritized ordering when backend slots are present
+  if (free.some((s) => s.isBackend)) {
+    return free.filter((s) => s.isBackend || maxDist === null || driveDist(from, s) <= maxDist);
+  }
+  return free
+    .map((s) => ({ s, d: driveDist(from, s) }))
+    .filter((x) => maxDist === null || x.d <= maxDist)
+    .sort((x, y) => ageMin(x.s, now) - ageMin(y.s, now) || x.d - y.d)
+    .map((x) => x.s);
 }
-const tightOnes = (spaces, now, car) => spaces.filter((s) => s.status === "free" && ageMin(s, now) <= FRESH_MAX && !fits(car, s));
+const tightOnes = (spaces, now, car) => spaces.filter((s) => s.status === "free" && !s.isBackend && ageMin(s, now) <= FRESH_MAX && !fits(car, s));
 const PLACES = [
   { id: "home", label: ["Home", "Zuhause"], street: "koerner", no: 12, pos: atNo("koerner", "12").pos },
   { id: "office", label: ["Office", "B\xFCro"], street: "stamm", no: 31, pos: atNo("stamm", "31").pos },
@@ -109,5 +144,6 @@ export {
   spaceKerb,
   spacePos,
   spacePt,
+  spaceTitle,
   tightOnes
 };

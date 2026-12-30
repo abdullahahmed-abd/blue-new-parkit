@@ -8,11 +8,13 @@ import { Mascot } from '../ui/Mascot';
 import { LockCard, LockFrame } from '../ui/Lock';
 import { KerbMap } from '../map/KerbMap';
 import { useLang, useT } from '../lib/i18n';
-import { actions, streetName, tripInfo, useActs, useNow, usePh, usePhoneId, useStore } from '../world/store';
-import { DRIVE_SPEED, OPENINGS, OPENINGS_START, PEAK_AT, ageMin, driveDist, listed, showDist, spacePos, spacePt } from '../world/data';
+import { REROUTE_CONFIG, actions, computeSoftThreshold, streetName, tripInfo, useActs, useNow, usePh, usePhoneId, useStore } from '../world/store';
+import { DRIVE_SPEED, OPENINGS, OPENINGS_START, PEAK_AT, ageMin, driveDist, listed, showDist, spacePt, spaceTitle } from '../world/data';
 import { DAY, MIN, dateLabel, hm, hmCeil, tier } from '../lib/clock';
 import { netPt, nextManeuver, pointAlong, route as findRoute, snap, streetById } from '../world/geo';
-import { addr, ageWord, byCar, toldLine } from '../lib/text';
+import { nextLiveManeuver } from '../lib/polyline';
+import { posToLatLon, projectPointOntoRoute } from '../lib/geoCoords';
+import { ageWord, byCar, toldLine } from '../lib/text';
 import { C } from '../theme/colors';
 import { ms, rf, s, vs } from '../theme/responsive';
 import { body, din, dinC } from '../theme/typography';
@@ -54,7 +56,7 @@ function NextRows({ rows, from, now, label }) {
         {rows.map((x) => {
           const a = ageMin(x, now);
           return (
-            <SignRow key={x.id} street={addr(streetName(x.street), x.no)} sub={`${showDist(driveDist(from, x))} M · ${quarterOf(x.street)}`} tier={tier(a)}
+            <SignRow key={x.id} street={spaceTitle(x)} sub={`${showDist(driveDist(from, x))} M · ${x.quarter ?? quarterOf(x.street)}`} tier={tier(a)}
               lbl={t('Freed', 'Frei seit')} num={`${a} MIN`} dot={tier(a) === 'g1'} onPress={() => acts.sheet({ kind: 'detail', id: x.id })} />
           );
         })}
@@ -131,12 +133,13 @@ export function Notif() {
   const now = useNow();
   const world = useStore((st) => st.world);
   const sp = world.spaces.find((x) => x.id === ph.ping?.spaceId) ?? world.spaces.find((x) => x.status === 'free') ?? world.spaces[0];
-  const d = driveDist(ph.pos, sp);
+  const d = driveDist(ph.gps ?? ph.pos, sp);
   const told = toldLine(t, ph.ping?.told ?? 0);
+  const titleText = sp?.isBackend ? spaceTitle(sp) : streetName(sp.street);
   return (
     <LockFrame time={hm(now)} date={dateLabel(now, lang === 'de')} micro={t('At most three of these for one wait.', 'Höchstens drei davon pro Wartezeit.')}>
       <LockCard right={t('now', 'jetzt')}
-        title={t(`A space just freed on ${streetName(sp.street)}`, `Gerade wurde ein Platz frei: ${streetName(sp.street)}`)}
+        title={t(`A space just freed: ${titleText}`, `Gerade wurde ein Platz frei: ${titleText}`)}
         text={t(`${showDist(d)} m away, ${byCar(t, d)}.`, `${showDist(d)} m entfernt, ${byCar(t, d)}.`) + (told ? ' ' + told : '')}
         goLabel={t('Take me there', 'Bring mich hin')} noLabel={t('Skip this one', 'Überspringen')}
         onGo={() => acts.acceptPing()} onNo={() => acts.skipPing()} />
@@ -153,12 +156,12 @@ export function Freed() {
   const world = useStore((st) => st.world);
   const sp = world.spaces.find((x) => x.id === ph.ping?.spaceId) ?? world.spaces.find((x) => x.status === 'free');
   if (!sp) return <Nothing404 back />;
-  const d = driveDist(ph.pos, sp);
+  const d = driveDist(ph.gps ?? ph.pos, sp);
   const age = ageMin(sp, now);
   const told = toldLine(t, ph.ping?.told ?? 0);
   const eta = (d / DRIVE_SPEED) * 1000;
   return (
-    <Screen left={streetById(sp.street).short} right={`${t('Freed', 'Frei seit')} ${hm(sp.freedAt ?? now)}`} back
+    <Screen left={sp.isBackend ? spaceTitle(sp) : streetById(sp.street).short} right={`${t('Freed', 'Frei seit')} ${hm(sp.freedAt ?? now)}`} back
       foot={
         <>
           <Btn icon={<ArrowR />} onPress={() => acts.takeMeThere(sp.id)}>{t('Take me there', 'Bring mich hin')} · {t('arrive', 'Ankunft')} {hmCeil(now + eta)}</Btn>
@@ -168,7 +171,7 @@ export function Freed() {
     >
       <PSign size="mid" />
       <Text style={[dinC(46, 2, tier(age) === 'g3' ? C.grey : C.green, { lineHeight: rf(46), textTransform: 'uppercase' }), { textAlign: 'center' }]}>{ageWord(t, age)}</Text>
-      <Text style={[din(26, 1.5, C.ink, { lineHeight: rf(26) * 1.1 }), { textAlign: 'center' }]}>{addr(streetName(sp.street), sp.no)}</Text>
+      <Text style={[din(26, 1.5, C.ink, { lineHeight: rf(26) * 1.1 }), { textAlign: 'center' }]}>{spaceTitle(sp)}</Text>
       <Lede center size={15} style={{ marginTop: -6 }}>{showDist(d)} m {t('away', 'entfernt')} · {byCar(t, d)}</Lede>
       <Notice icon="info">
         <B color={C.ink}>{t('First come, first served.', 'Wer zuerst kommt, parkt zuerst.')}</B>{' '}
@@ -184,11 +187,29 @@ export function Freed() {
 const ARROW_STRAIGHT = '<svg viewBox="0 0 110 96" xmlns="http://www.w3.org/2000/svg"><path d="M55,92 L55,40" fill="none" stroke="#0A4C9B" stroke-width="17" stroke-linecap="round"/><polygon points="29,42 55,4 81,42" fill="#0A4C9B"/></svg>';
 const ARROW_RIGHT = '<svg viewBox="0 0 110 96" xmlns="http://www.w3.org/2000/svg"><g><path d="M26,92 L26,44 Q26,26 44,26 L64,26" fill="none" stroke="#0A4C9B" stroke-width="17" stroke-linecap="round"/><polygon points="60,6 98,26 60,46" fill="#0A4C9B"/></g></svg>';
 const ARROW_LEFT = '<svg viewBox="0 0 110 96" xmlns="http://www.w3.org/2000/svg"><g transform="translate(110,0) scale(-1,1)"><path d="M26,92 L26,44 Q26,26 44,26 L64,26" fill="none" stroke="#0A4C9B" stroke-width="17" stroke-linecap="round"/><polygon points="60,6 98,26 60,46" fill="#0A4C9B"/></g></svg>';
+const ARROW_SLIGHT_RIGHT = '<svg viewBox="0 0 110 96" xmlns="http://www.w3.org/2000/svg"><g><path d="M36,92 L36,56 Q36,42 48,32 L72,18" fill="none" stroke="#0A4C9B" stroke-width="17" stroke-linecap="round"/><polygon points="56,6 96,6 76,40" fill="#0A4C9B"/></g></svg>';
+const ARROW_SLIGHT_LEFT = '<svg viewBox="0 0 110 96" xmlns="http://www.w3.org/2000/svg"><g transform="translate(110,0) scale(-1,1)"><path d="M36,92 L36,56 Q36,42 48,32 L72,18" fill="none" stroke="#0A4C9B" stroke-width="17" stroke-linecap="round"/><polygon points="56,6 96,6 76,40" fill="#0A4C9B"/></g></svg>';
+const ARROW_SHARP_RIGHT = '<svg viewBox="0 0 110 96" xmlns="http://www.w3.org/2000/svg"><g><path d="M28,92 L28,38 Q28,18 48,28 L72,46" fill="none" stroke="#0A4C9B" stroke-width="17" stroke-linecap="round"/><polygon points="78,24 98,64 56,62" fill="#0A4C9B"/></g></svg>';
+const ARROW_SHARP_LEFT = '<svg viewBox="0 0 110 96" xmlns="http://www.w3.org/2000/svg"><g transform="translate(110,0) scale(-1,1)"><path d="M28,92 L28,38 Q28,18 48,28 L72,46" fill="none" stroke="#0A4C9B" stroke-width="17" stroke-linecap="round"/><polygon points="78,24 98,64 56,62" fill="#0A4C9B"/></g></svg>';
+const ARROW_UTURN = '<svg viewBox="0 0 110 96" xmlns="http://www.w3.org/2000/svg"><g><path d="M34,92 L34,34 A22,22 0 0 1 78,34 L78,56" fill="none" stroke="#0A4C9B" stroke-width="17" stroke-linecap="round"/><polygon points="58,52 98,52 78,86" fill="#0A4C9B"/></g></svg>';
+const ARROW_ROUNDABOUT = '<svg viewBox="0 0 110 96" xmlns="http://www.w3.org/2000/svg"><g><path d="M55,92 L55,70" fill="none" stroke="#0A4C9B" stroke-width="17" stroke-linecap="round"/><circle cx="55" cy="48" r="20" fill="none" stroke="#0A4C9B" stroke-width="15"/><path d="M72,36 L88,20" fill="none" stroke="#0A4C9B" stroke-width="14" stroke-linecap="round"/><polygon points="72,6 104,6 98,36" fill="#0A4C9B"/></g></svg>';
+
+const ARROW_MAP = {
+  straight: ARROW_STRAIGHT,
+  right: ARROW_RIGHT,
+  left: ARROW_LEFT,
+  'slight-right': ARROW_SLIGHT_RIGHT,
+  'slight-left': ARROW_SLIGHT_LEFT,
+  'sharp-right': ARROW_SHARP_RIGHT,
+  'sharp-left': ARROW_SHARP_LEFT,
+  uturn: ARROW_UTURN,
+  roundabout: ARROW_ROUNDABOUT,
+};
 
 function TurnArrow({ kind }) {
-  if (kind === 'arrive') return <View style={{ alignSelf: 'center' }}><Ico n="check" s={76} c={C.green} w={3.4} /></View>;
-  const xml = kind === 'straight' ? ARROW_STRAIGHT : kind === 'left' ? ARROW_LEFT : ARROW_RIGHT;
-  return <View style={{ alignSelf: 'center' }}><SvgXml xml={xml} width={s(100)} height={s(87)} /></View>;
+  if (kind === 'arrive') return <View style={{ alignSelf: 'center' }}><Ico n="check" s={44} c={C.green} w={3.4} /></View>;
+  const xml = ARROW_MAP[kind] ?? ARROW_STRAIGHT;
+  return <View style={{ alignSelf: 'center' }}><SvgXml xml={xml} width={s(52)} height={s(45)} /></View>;
 }
 
 export function OnTheWay() {
@@ -200,46 +221,141 @@ export function OnTheWay() {
   const trip = ph.route;
   const sp = trip ? world.spaces.find((x) => x.id === trip.spaceId) : undefined;
   if (!trip || !sp) return <Nothing404 back />;
-  const info = tripInfo(trip, now);
+  const isLive = Boolean(trip.isLiveRoute);
+  const isGuest = ph.accountType === 'GUEST' || ph.auth === 'guest';
+  const info = tripInfo(trip, now, DRIVE_SPEED, ph.gps);
   const arrived = info.arrived || !!trip.arrivedAt;
-  const at = arrived ? trip.to : snap(pointAlong(info.route, info.travelled).pt);
-  const rest = findRoute(at, trip.to);
-  const man = nextManeuver(info.route, info.travelled);
-  const kind = arrived ? 'arrive' : man.kind === 'arrive' && man.dist > 14 ? 'straight' : man.kind;
-  const dist = showDist(man.kind === 'arrive' ? rest.len : man.dist);
-  const street = streetName(man.into);
-  const intoText =
-    kind === 'right' ? t(`Right into ${street}`, `Rechts in die ${street}`)
-    : kind === 'left' ? t(`Left into ${street}`, `Links in die ${street}`)
-    : t(`Straight on to ${addr(streetName(sp.street), sp.no)}`, `Geradeaus bis ${addr(streetName(sp.street), sp.no)}`);
+
+  let at = trip.to;
+  let rest = trip;
+  let kind = 'arrive';
+  let dist = showDist(info.rest);
+  let intoText = t(`Head to ${spaceTitle(sp)}`, `Weiter nach ${spaceTitle(sp)}`);
+  let youPos = trip.lngLats ? (ph.gps ?? ph.pos) : at;
+  let heading = typeof ph.gps?.heading === 'number' ? ph.gps.heading : null;
+
+  if (!isLive) {
+    at = arrived ? trip.to : snap(pointAlong(info.route, info.travelled).pt);
+    rest = trip.lngLats ? { ...findRoute(at, trip.to), lngLats: trip.lngLats } : findRoute(at, trip.to);
+    const man = nextManeuver(info.route, info.travelled);
+    kind = arrived ? 'arrive' : man.kind === 'arrive' && man.dist > 14 ? 'straight' : man.kind;
+    dist = showDist(trip.apiDistance && !arrived ? Math.max(0, trip.apiDistance - info.travelled) : man.kind === 'arrive' ? rest.len : man.dist);
+    const street = streetName(man.into);
+    intoText =
+      kind === 'right' ? t(`Right into ${street}`, `Rechts in die ${street}`)
+        : kind === 'left' ? t(`Left into ${street}`, `Links in die ${street}`)
+          : t(`Straight on to ${spaceTitle(sp)}`, `Geradeaus bis ${spaceTitle(sp)}`);
+    youPos = trip.lngLats ? (ph.gps ?? ph.pos) : at;
+  } else {
+    const rawPos = ph.gps ?? trip.from;
+    const rawLL = posToLatLon(rawPos);
+    const proj = projectPointOntoRoute(rawLL, trip.lngLats);
+    const liveMan = arrived
+      ? { kind: 'arrive', distToTurn: 0, en: spaceTitle(sp), de: spaceTitle(sp) }
+      : nextLiveManeuver(trip, proj, info.rest, spaceTitle(sp));
+
+    kind = arrived ? 'arrive' : liveMan.kind;
+    dist = arrived ? 0 : showDist(liveMan.distToTurn);
+
+    const snapLimit = computeSoftThreshold(ph.gps?.accuracy);
+    if (proj && proj.crossTrackMeters <= snapLimit) {
+      // Snap live blue pointer onto the road line & trim passed segment behind pointer
+      youPos = { latitude: proj.snappedCoord[1], longitude: proj.snappedCoord[0] };
+      rest = { ...trip, lngLats: proj.remainingCoords };
+    } else if (proj) {
+      youPos = rawPos;
+      rest = {
+        ...trip,
+        lngLats: [[rawLL.longitude, rawLL.latitude], ...proj.remainingCoords],
+      };
+    } else {
+      youPos = rawPos;
+    }
+
+    if (heading === null) {
+      heading = proj?.segmentBearing ?? trip.routeBearing ?? null;
+    }
+
+    if (trip.rerouting) {
+      intoText = t(
+        `Recalculating... (${(trip.rerouteCount ?? 0) + 1})`,
+        `Route wird neu berechnet... (${(trip.rerouteCount ?? 0) + 1})`,
+      );
+    } else if (trip.loadingRoute) {
+      intoText = t(`Calculating route to ${spaceTitle(sp)}...`, `Route nach ${spaceTitle(sp)} wird berechnet...`);
+    } else {
+      intoText = t(liveMan.en, liveMan.de);
+    }
+  }
+
+  const fitPts = isLive ? undefined : [trip.lngLats ? (ph.gps ?? ph.pos) : netPt(at), spacePt(sp)];
   const age = ageMin(sp, now);
   return (
-    <Screen left={t('On the way', 'Unterwegs')} right={arrived ? `${t('Arrived', 'Angekommen')} ${hm(trip.arrivedAt ?? now)}` : `${t('Arrive', 'Ankunft')} ${hmCeil(now + info.etaMs)}`} flush
+    <Screen left={t('On the way', 'Unterwegs')} right={arrived ? `${t('Arrived', 'Angekommen')} ${hm(trip.arrivedAt ?? now)}` : `${t('Arrive', 'Ankunft')} ${hmCeil(now + (isLive ? info.etaMs : (trip.apiDuration ? trip.apiDuration * 1000 : info.etaMs)))}`} flush
       foot={
         <>
-          <Strip ghost>{arrived ? t('When you stop, we ask if you have parked', 'Wenn du anhältst, fragen wir, ob du geparkt hast') : t(`Space still marked free · Freed ${age} min ago`, `Platz noch als frei markiert · Frei seit ${age} Min.`)}</Strip>
+          <Strip ghost>
+            {trip.rerouting
+              ? t(`Recalculating route (${(trip.rerouteCount ?? 0) + 1})...`, `Route wird neu berechnet (${(trip.rerouteCount ?? 0) + 1})...`)
+              : arrived
+                ? t('You reached the destination. Mark parked or report if gone.', 'Ziel erreicht. Parken bestätigen oder melden, falls weg.')
+                : t(`Space still marked free · Freed ${age} min ago`, `Platz noch als frei markiert · Frei seit ${age} Min.`)}
+          </Strip>
+          {isLive && !arrived && (trip.rerouteCount ?? 0) >= REROUTE_CONFIG.MAX_REROUTES_PER_SESSION && !trip.rerouting ? (
+            <Btn kind="outline" onPress={() => acts.rerouteNow()}>{t('Recalculate', 'Neu berechnen')}</Btn>
+          ) : null}
+          {isLive && arrived ? (
+            <>
+              <Btn icon={<ArrowR />} onPress={() => acts.go('markparked')}>{t('I have arrived · Park here', 'Angekommen · Hier parken')}</Btn>
+              <TextLink
+                onPress={() => {
+                  if (isGuest) {
+                    acts.promptGoogleUpgrade(
+                      t('Reporting a spot requires a Google account. Please sign in with Google first.', 'Zum Melden eines Parkplatzes bitte zuerst mit Google anmelden.'),
+                    );
+                    return;
+                  }
+                  acts.go('rwhy');
+                }}
+              >
+                {t('Space not there? Report', 'Platz nicht da? Melden')}
+              </TextLink>
+            </>
+          ) : null}
           <Btn kind="cancel" icon={<Ico n="close" s={16} c={C.red} w={3.4} />} onPress={() => acts.cancelRoute()}>{t('Cancel route', 'Route abbrechen')}</Btn>
         </>
       }
     >
-      <View style={{ paddingHorizontal: s(18), paddingTop: vs(14), gap: ms(12) }}>
-        <Plaque style={{ alignItems: 'center', paddingTop: vs(26), paddingBottom: vs(22) }}>
+      <View style={{ paddingHorizontal: s(14), paddingTop: vs(8), gap: ms(6) }}>
+        <Plaque style={{ flexDirection: 'row', alignItems: 'center', gap: s(14), paddingVertical: vs(10), paddingHorizontal: s(14) }}>
           <TurnArrow kind={kind} />
-          {arrived ? (
-            <>
-              <Text style={[dinC(44, 2, C.ink, { lineHeight: rf(44) }), { marginTop: 10, textAlign: 'center' }]}>{t('ARRIVED', 'ANGEKOMMEN')}</Text>
-              <Text style={[din(14, 2, C.grey), { marginTop: 10, textAlign: 'center' }]}>{addr(streetName(sp.street), sp.no)} · {t('look for the green kerb', 'such den grünen Randstein')}</Text>
-            </>
-          ) : (
-            <>
-              <Text style={[dinC(84, 1, C.ink, { lineHeight: rf(84) }), { marginTop: 10 }]}>{dist} M</Text>
-              <Text style={[din(14, 2, C.grey), { marginTop: 10, textAlign: 'center' }]}>{intoText}</Text>
-            </>
-          )}
+          <View style={{ flex: 1, minWidth: 0 }}>
+            {arrived ? (
+              <>
+                <Text style={[dinC(28, 1.5, C.ink, { lineHeight: rf(28) })]}>{t('ARRIVED', 'ANGEKOMMEN')}</Text>
+                <Text numberOfLines={2} style={[din(12, 1.4, C.grey), { marginTop: 2 }]}>{spaceTitle(sp)} · {t('look for the green kerb', 'such den grünen Randstein')}</Text>
+              </>
+            ) : (
+              <>
+                <Text style={[dinC(40, 1, C.ink, { lineHeight: rf(40) })]}>
+                  {dist >= 1000 ? `${(dist / 1000).toFixed(1)} KM` : `${dist} M`}
+                </Text>
+                <Text numberOfLines={2} style={[din(12.5, 1.4, C.grey), { marginTop: 2 }]}>{intoText}</Text>
+                {isLive && !trip.rerouting && !trip.loadingRoute ? (
+                  <Text numberOfLines={1} style={[din(9.5, 1.2, C.greyLt), { marginTop: 2 }]}>
+                    {t(
+                      `${showDist(info.rest)} M TO DESTINATION`,
+                      `${showDist(info.rest)} M BIS ZUM ZIEL`,
+                    )}
+                  </Text>
+                ) : null}
+              </>
+            )}
+          </View>
         </Plaque>
         <Ribbon />
       </View>
-      <KerbMap fill flush now={now} car={ph.car} you={at} route={rest} spaces={[sp]} allSpaces={world.spaces} fit={[netPt(at), spacePt(sp)]} label={t('Route to the space', 'Route zum Platz')} style={{ marginTop: 12 }} />
+      <KerbMap fill flush now={now} car={ph.car} you={youPos} heading={heading} followUser={isLive} route={rest} spaces={[sp]} allSpaces={world.spaces} fit={fitPts} zoom={isLive ? 2 : 1} label={t('Route to the space', 'Route zum Platz')} style={{ marginTop: 6 }} />
     </Screen>
   );
 }
@@ -252,12 +368,13 @@ export function NotThere() {
   const world = useStore((st) => st.world);
   const id = ph.route?.spaceId ?? ph.lost?.spaceId ?? 'sp1';
   const sp = world.spaces.find((x) => x.id === id);
-  const { rows, now } = useNextBest(id, ph.pos);
+  const origin = ph.gps ?? ph.pos;
+  const { rows, now } = useNextBest(id, origin);
   if (!sp) return <Nothing404 back />;
   const arrivedAt = ph.route?.arrivedAt ?? now;
-  const nearest = rows[0] ? showDist(driveDist(ph.pos, rows[0])) : 0;
+  const nearest = rows[0] ? showDist(driveDist(origin, rows[0])) : 0;
   return (
-    <Screen left={streetById(sp.street).short} right={`${t('Arrived', 'Angekommen')} ${hm(arrivedAt)}`}
+    <Screen left={sp.isBackend ? spaceTitle(sp) : streetById(sp.street).short} right={`${t('Arrived', 'Angekommen')} ${hm(arrivedAt)}`}
       foot={
         <>
           <Btn icon={<ArrowR />} onPress={() => acts.go('rwhy')}>{t('Report · not there', 'Melden · nicht da')}</Btn>
@@ -313,17 +430,18 @@ export function Taken() {
   const world = useStore((st) => st.world);
   const lostId = ph.lost?.spaceId ?? 'sp1';
   const sp = world.spaces.find((x) => x.id === lostId);
-  const { rows, now } = useNextBest(lostId, ph.pos);
+  const origin = ph.gps ?? ph.pos;
+  const { rows, now } = useNextBest(lostId, origin);
   if (!sp) return <Nothing404 back />;
-  const away = showDist(findRoute(ph.pos, spacePos(sp)).len);
+  const away = showDist(driveDist(origin, sp));
   const best = rows[0];
-  const bestD = best ? driveDist(ph.pos, best) : 0;
+  const bestD = best ? driveDist(origin, best) : 0;
   return (
-    <Screen left={streetById(sp.street).short} right={t(`Still ${away} m away`, `Noch ${away} m entfernt`)}
+    <Screen left={sp.isBackend ? spaceTitle(sp) : streetById(sp.street).short} right={t(`Still ${away} m away`, `Noch ${away} m entfernt`)}
       foot={
         <>
           {best ? (
-            <Btn icon={<ArrowR />} onPress={() => acts.takeMeThere(best.id)}>{t(`Take me to ${streetName(best.street)}`, `Zur ${streetName(best.street)}`)} · {t('arrive', 'Ankunft')} {hmCeil(now + (bestD / DRIVE_SPEED) * 1000)}</Btn>
+            <Btn icon={<ArrowR />} onPress={() => acts.takeMeThere(best.id)}>{t(`Take me to ${spaceTitle(best)}`, `Zur ${spaceTitle(best)}`)} · {t('arrive', 'Ankunft')} {hmCeil(now + (bestD / DRIVE_SPEED) * 1000)}</Btn>
           ) : (
             <Btn icon={<ArrowR />} onPress={() => acts.go('nothing')}>{t('See when it usually opens up', 'Wann es meist frei wird')}</Btn>
           )}
@@ -334,7 +452,7 @@ export function Taken() {
     >
       <GonePlaque top={t('Taken while you drove', 'Vergeben, während du fuhrst')} line={t(`Somebody parked there at ${hm(ph.lost?.at ?? now)}. You were still ${away} m away.`, `Um ${hm(ph.lost?.at ?? now)} hat dort jemand geparkt. Du warst noch ${away} m entfernt.`)} />
       <Notice icon="info">{t('We stopped the route rather than send you the rest of the way to nothing.', 'Wir haben die Route beendet, statt dich umsonst weiterfahren zu lassen.')}</Notice>
-      <NextRows rows={rows} from={ph.pos} now={now} label={t(`Next best, ${best ? showDist(bestD) : 0} m from where you are now`, `Nächstbester Platz, ${best ? showDist(bestD) : 0} m von deinem Standort`)} />
+      <NextRows rows={rows} from={origin} now={now} label={t(`Next best, ${best ? showDist(bestD) : 0} m from where you are now`, `Nächstbester Platz, ${best ? showDist(bestD) : 0} m von deinem Standort`)} />
     </Screen>
   );
 }

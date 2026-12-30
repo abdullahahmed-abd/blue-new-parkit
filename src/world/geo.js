@@ -40,8 +40,21 @@ function along(e, m) {
   const A = e.pts[k - 1], B = e.pts[k], L = e.cum[k] - e.cum[k - 1] || 1e-9;
   return { p: lerp(A, B, (d - e.cum[k - 1]) / L), dir: { x: (B.x - A.x) / L, y: (B.y - A.y) / L } };
 }
-const netPt = (p) => along(EDGES[p.e], p.u * EDGES[p.e].len).p;
-const quarterAt = (p) => quarterName(EDGES[p.e].q);
+const ORIGIN_LAT_G = W.origin?.[0] ?? 50.95;
+const ORIGIN_LON_G = W.origin?.[1] ?? 6.9175;
+const M_LAT_G = 111320;
+const M_LON_G = M_LAT_G * Math.cos((ORIGIN_LAT_G * Math.PI) / 180);
+const netPt = (p) => {
+  if (!p) return { x: 0, y: 0 };
+  if (typeof p.x === "number" && typeof p.y === "number") return p;
+  if (typeof p.latitude === "number" && typeof p.longitude === "number") {
+    return { x: (p.longitude - ORIGIN_LON_G) * M_LON_G, y: (ORIGIN_LAT_G - p.latitude) * M_LAT_G };
+  }
+  const edge = EDGES[p.e];
+  if (!edge) return { x: 0, y: 0 };
+  return along(edge, (p.u ?? 0) * edge.len).p;
+};
+const quarterAt = (p) => quarterName(EDGES[p?.e]?.q ?? 1);
 function slice(e, m0, m1) {
   const lo = Math.min(m0, m1), hi = Math.max(m0, m1);
   const out = [along(e, lo).p];
@@ -171,6 +184,11 @@ function mk(parts) {
 }
 const ROUTES = /* @__PURE__ */ new Map();
 function route(from, to, mode = "drive") {
+  if (!from || !to || typeof from.e !== "number" || typeof to.e !== "number" || typeof from.u !== "number" || typeof to.u !== "number") {
+    const a = netPt(from), b = netPt(to);
+    const len = dist(a, b);
+    return { pts: [a, b], segs: [{ a, b, street: to?.street ?? from?.street ?? "venloer", len }], len };
+  }
   const key = `${mode}|${from.e}|${from.u.toFixed(4)}|${to.e}|${to.u.toFixed(4)}`;
   const hit = ROUTES.get(key);
   if (hit) return hit;
@@ -180,7 +198,12 @@ function route(from, to, mode = "drive") {
   return r;
 }
 function findRoute(from, to, mode) {
-  const eF = EDGES[from.e], eT = EDGES[to.e];
+  const eF = from && typeof from.e === "number" ? EDGES[from.e] : null;
+  const eT = to && typeof to.e === "number" ? EDGES[to.e] : null;
+  if (!eF || !eT) {
+    const pA = netPt(from), pB = netPt(to);
+    return mk([{ pts: [pA, pB], street: from?.street ?? to?.street ?? "venloer" }]);
+  }
   const mF = from.u * eF.len, mT = to.u * eT.len;
   const canFwd = (e) => mode === "walk" || e.oneway !== -1;
   const canBack = (e) => mode === "walk" || e.oneway !== 1;
@@ -247,7 +270,11 @@ function nextManeuver(r, d) {
   return { kind: "arrive", dist: 0, into: r.segs[r.segs.length - 1]?.street ?? "venloer" };
 }
 function kerbAt(pos, len, side) {
-  const e = EDGES[pos.e];
+  const e = pos && typeof pos.e === "number" ? EDGES[pos.e] : null;
+  if (!e) {
+    const p = netPt(pos);
+    return { a: p, b: p, mid: p, n: { x: 0, y: side || 1 }, dir: { x: 1, y: 0 } };
+  }
   const c = clamp(pos.u * e.len, Math.min(len / 2, e.len / 2), Math.max(e.len - len / 2, e.len / 2));
   const p0 = along(e, c - len / 2).p, p1 = along(e, c + len / 2).p;
   const L = dist(p0, p1) || 1e-9;

@@ -1,25 +1,29 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Text, View } from 'react-native';
-import { Btn, CountRow, CountSign, CountUp, Ico, B, Micro, Notice, PlaceRow, Plaque, RowList, Screen, Seg, SetRow, SignBox, Toggle } from '../ui/components';
+import { Btn, Ico, B, Micro, Notice, PlaceRow, Plaque, RowList, Screen, Seg, SetRow, SignBox, Toggle } from '../ui/components';
+import { HistoryCounts, useHistory } from './history';
 import { useT } from '../lib/i18n';
-import { clockControls, useActs, usePh, useStore } from '../world/store';
+import { useActs, usePh, useStore } from '../world/store';
 import { C } from '../theme/colors';
-import { bw, ms, rf, s } from '../theme/responsive';
-import { din, dinC } from '../theme/typography';
+import { bw, ms, s } from '../theme/responsive';
+import { din } from '../theme/typography';
 
 export function Profile() {
   const t = useT();
   const acts = useActs();
   const ph = usePh();
   const [ask, setAsk] = useState(false);
-  const { passed, helped } = ph.stats;
-  const missed = Math.max(0, passed - helped);
+  const history = useHistory();
   const who =
-    ph.auth === 'google' ? { id: 'l.brandt@example.com', how: t('Signed in with Google', 'Mit Google angemeldet') }
-    : ph.auth === 'apple' ? { id: 'r7q2k9@example.com', how: t('Signed in with Apple', 'Mit Apple angemeldet') }
-    : { id: t('No account', 'Kein Konto'), how: t('Parkit works without signing in', 'Parkit funktioniert auch ohne Anmeldung') };
+    ph.auth === 'google' ? { label: t('Google account', 'Google-Konto'), how: t('Signed in with Google', 'Mit Google angemeldet') }
+      : ph.auth === 'apple' ? { label: t('Apple account', 'Apple-Konto'), how: t('Signed in with Apple', 'Mit Apple angemeldet') }
+        : ph.auth === 'guest' || ph.accountType === 'GUEST' ? { label: t('Guest account', 'Gastkonto'), how: t('Guest session · Sign up with Google to save history', 'Gastsitzung · Mit Google anmelden zum Sichern') }
+          : { label: t('No account', 'Kein Konto'), how: t('Parkit works without signing in', 'Parkit funktioniert auch ohne Anmeldung') };
+  const isGuest = ph.accountType === 'GUEST' || ph.auth === 'guest';
+  const isRegistered = ph.accountType === 'REGISTERED' || (ph.auth === 'google' && ph.accountType !== 'GUEST');
+  const placesCount = Array.isArray(ph.savedPlaces) ? ph.savedPlaces.length : 0;
   return (
-    <Screen left={t('You', 'Du')} right={t('Since March', 'Seit März')} back
+    <Screen left={t('You', 'Du')} right={history.since} back
       foot={
         ask ? (
           <>
@@ -41,7 +45,7 @@ export function Profile() {
             <Ico n="user" s={24} c="#fff" w={2.6} />
           </SignBox>
           <View style={{ flex: 1, minWidth: 0 }}>
-            <Text style={din(17, 0.3, C.ink, { textTransform: 'none' })}>{who.id}</Text>
+            <Text style={din(17, 0.3, C.ink, { textTransform: 'none' })}>{who.label}</Text>
             <Text style={[din(11, 1.6, C.grey), { marginTop: 3 }]}>{who.how}</Text>
           </View>
         </View>
@@ -51,14 +55,40 @@ export function Profile() {
           <B color={C.ink}>{t('Delete your account?', 'Konto löschen?')}</B> {t('Your account and saved places go. You can start again any time.', 'Dein Konto und deine gespeicherten Orte werden entfernt. Du kannst jederzeit neu anfangen.')}
         </Notice>
       ) : null}
-      <CountRow>
-        <CountSign tone="blue" num={<CountUp to={passed} style={dinC(64, 0, '#fff', { lineHeight: rf(64) })} />} label={t('Passed on', 'Weitergegeben')} />
-        <CountSign tone="green" num={<CountUp to={helped} style={dinC(64, 0, '#fff', { lineHeight: rf(64) })} />} label={t('Drivers helped', 'Fahrern geholfen')} />
-      </CountRow>
-      <Text style={[din(11, 1.8, C.grey, { lineHeight: rf(11) * 1.4 }), { textAlign: 'center' }]}>{t(`${helped} taken by someone · ${missed} reached nobody`, `${helped} von anderen genommen · ${missed} ohne Abnehmer`)}</Text>
+      <HistoryCounts history={history} />
       <RowList>
+        {ph.parked ? (
+          <PlaceRow
+            icon="pin"
+            name={t('Your parked car', 'Dein geparktes Auto')}
+            sub={
+              typeof ph.parked.distanceMeters === 'number'
+                ? `${ph.parked.distanceMeters} M${ph.parked.walkMinutes ? ` · ${ph.parked.walkMinutes} min` : ''}`
+                : t('View location or walk to car', 'Standort oder Fußweg zum Auto')
+            }
+            onPress={() => {
+              acts.fetchParkedCar?.();
+              acts.go('yourcar');
+            }}
+          />
+        ) : null}
         <PlaceRow icon="list" name={t('Your history', 'Dein Verlauf')} sub={t('All of them, street by street', 'Alle, Straße für Straße')} onPress={() => acts.go('given')} />
-        <PlaceRow icon="pin" name={t('Your places', 'Deine Orte')} sub={t('Home · Office · Gym', 'Zuhause · Büro · Studio')} fact={t('3 saved', '3 Orte')} none onPress={() => acts.go('places')} />
+        <PlaceRow
+          icon="pin"
+          name={t('Your places', 'Deine Orte')}
+          sub={t('Home · Office · Other', 'Zuhause · Büro · Sonstiges')}
+          fact={isRegistered ? t(`${placesCount}/20`, `${placesCount}/20`) : t('Google only', 'Nur Google')}
+          none={!isRegistered || placesCount === 0}
+          onPress={() => {
+            if (isGuest) {
+              acts.promptGoogleUpgrade(
+                t('Saved places require a Google account. Please sign in with Google first.', 'Gespeicherte Orte erfordern ein Google-Konto. Bitte melde dich zuerst mit Google an.'),
+              );
+              return;
+            }
+            acts.openPlaces('all');
+          }}
+        />
         <PlaceRow icon="gear" name={t('Settings', 'Einstellungen')} sub={t('Alerts and permissions', 'Hinweise und Berechtigungen')} onPress={() => acts.go('settings')} />
       </RowList>
     </Screen>
@@ -71,10 +101,18 @@ export function Settings() {
   const ph = usePh();
   const lang = useStore((st) => st.lang);
   const st = ph.settings;
+  useEffect(() => {
+    acts.fetchSettings();
+  }, [acts]);
   const later = () => acts.toast(t('The full text is being finalised before launch.', 'Der vollständige Text wird vor dem Start fertiggestellt.'));
   const box = { backgroundColor: '#fff', borderWidth: bw(3), borderColor: C.line, borderRadius: ms(10, 0.4), paddingHorizontal: s(16) };
+  const statusLabel = ph.settingsBusy
+    ? t('Saving...', 'Speichert...')
+    : st.alertMe
+      ? t('Alerts on', 'Hinweise an')
+      : t('Alerts off', 'Hinweise aus');
   return (
-    <Screen left={t('Settings', 'Einstellungen')} right={st.alertMe ? t('Alerts on', 'Hinweise an') : t('Alerts off', 'Hinweise aus')} back>
+    <Screen left={t('Settings', 'Einstellungen')} right={statusLabel} back>
       <View style={[box, { paddingVertical: 4 }]}>
         <SetRow first title={t('Alert me', 'Hinweise')} hint={t('One quiet ping. Nothing else.', 'Ein leiser Hinweis. Sonst nichts.')}>
           <Toggle on={st.alertMe} onChange={(v) => acts.setSetting('alertMe', v)} label={t('Alert me', 'Hinweise')} />
@@ -89,7 +127,7 @@ export function Settings() {
           <Seg label={t('Distance', 'Entfernung')} value={st.dist} opts={[[200, '200 M'], [400, '400 M'], [800, '800 M']]} onChange={(v) => acts.setSetting('dist', v)} />
         </SetRow>
         <SetRow title={t('Language', 'Sprache')} hint={t('The app and the alerts.', 'Die App und die Hinweise.')}>
-          <Seg label={t('Language', 'Sprache')} value={lang} opts={[['de', 'Deutsch'], ['en', 'English']]} onChange={(v) => clockControls.setLang(v)} />
+          <Seg label={t('Language', 'Sprache')} value={lang} opts={[['de', 'Deutsch'], ['en', 'English']]} onChange={(v) => acts.setLanguage(v)} />
         </SetRow>
       </View>
       <View style={[box, { paddingVertical: 2 }]}>
